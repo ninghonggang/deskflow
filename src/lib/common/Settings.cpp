@@ -318,6 +318,12 @@ void Settings::checkIfSettingsWritableChange()
 
 QVariant Settings::defaultValue(const QString &key)
 {
+  // Our fork: automatic discovery is on by default. A typed server address is
+  // still used as a direct-query hint (and as a cross-subnet fallback), so
+  // existing configurations keep working without any UI change.
+  if (key == Client::AutoServerDiscovery)
+    return true;
+
   if (key.startsWith(QStringLiteral("computer_"))) {
     const auto computerKey = key.mid(key.indexOf('/') + 1);
     return computerDefaults(computerKey);
