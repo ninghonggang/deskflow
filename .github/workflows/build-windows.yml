@@ -21,6 +21,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Always build our merged branch, even when dispatched from master.
+          ref: feature/clipboard-images
 
       - name: Setup MSVC (x64)
         uses: TheMrMilchmann/setup-msvc-dev@v4
