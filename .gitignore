@@ -7,6 +7,7 @@
 /build
 /build-ninja
 /build-clipboard
+/build-merged
 /dist
 /deps
 /tmp
