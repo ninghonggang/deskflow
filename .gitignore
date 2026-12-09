@@ -5,6 +5,8 @@
 
 # temp dirs created during build
 /build
+/build-ninja
+/build-clipboard
 /dist
 /deps
 /tmp
