@@ -51,10 +51,9 @@ jobs:
           revision: master
 
       - name: Configure
-        shell: bash
-        run: |
-          cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON \
-            ${{ steps.vcpkg.outputs.vcpkg-cmake-config }}
+        # Use the runner default shell (pwsh): bash eats the backslashes in
+        # the vcpkg toolchain path (D:\a\...\vcpkg.cmake -> D:adeskflow...).
+        run: cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON ${{ steps.vcpkg.outputs.vcpkg-cmake-config }}
 
       - name: Build
         shell: bash
