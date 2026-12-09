@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: MIT
+# 手动触发：编译 Windows x64 版 deskflow（含 #10201 剪贴板图片修复）。
+# 源码为本 fork 的 feature/clipboard-images 分支：#10201 + macOS TIS 主队列补丁。
+# TIS 补丁只涉及 macOS 专用文件，Windows 端不会编译进去。
+
+name: Build Windows (clipboard images)
+
+on:
+  workflow_dispatch:
+
+env:
+  QT_VERSION: "6.11.3"
+  VCPKG_TRIPLET: "x64-windows-release"
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Always build our merged branch, even when dispatched from master.
+          ref: feature/clipboard-images
+
+      - name: Setup MSVC (x64)
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+          spectre: true
+
+      - name: Install Qt
+        id: qt
+        uses: jurplel/install-qt-action@v4
+        env:
+          AQT_CONFIG: ${{ github.workspace }}/.github/actions/install-dependencies/aqt.ini
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@16db45a70b5905ad596941b223469bc86a56901e
+
+      - name: Install OpenSSL via vcpkg
+        id: vcpkg
+        uses: johnwason/vcpkg-action@v8
+        with:
+          pkgs: openssl
+          extra-args: --classic --host-triplet=${{ env.VCPKG_TRIPLET }}
+          triplet: ${{ env.VCPKG_TRIPLET }}
+          token: ${{ github.token }}
+          revision: master
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON \
+            ${{ steps.vcpkg.outputs.vcpkg-cmake-config }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 8
+
+      - name: Deploy Qt runtime and collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exes = Get-ChildItem -Path build/bin -Recurse -Filter *.exe -File
+          foreach ($exe in $exes) {
+            Copy-Item $exe.FullName -Destination dist
+          }
+          # windeployqt copies Qt DLLs + plugins next to the exe (on PATH after install-qt-action)
+          $guiExe = Join-Path $PWD "dist/deskflow.exe"
+          $windeployqt = (Get-Command windeployqt -ErrorAction SilentlyContinue).Source
+          if ($windeployqt -and (Test-Path $guiExe)) {
+            & $windeployqt --release --no-compiler-runtime --no-translations $guiExe
+          } else {
+            Write-Warning "windeployqt or deskflow.exe not found; Qt DLLs may be missing"
+          }
+          Get-ChildItem dist -Recurse -File | Select-Object FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskflow-windows-clipboard-images
+          path: dist/**
+          retention-days: 30
