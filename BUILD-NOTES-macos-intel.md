@@ -61,9 +61,17 @@ HIToolbox 的断言检查的是「**两个不同线程调用过 TIS**」，不�
 Homebrew 现在**没有 x86_64 macOS 的 bottle**（`qt`、`cmake`、`openssl@3` 全都没有），
 只能从源码编译，Qt 尤其要数小时。替代来源：
 
+> **本机实际路径**：项目根 = `/Volumes/NhgWork/01-work/99-我的资料/MyProgram/001-Deskflow`
+> 下面命令里的 `$PROJ` / `$QTDIR` 请按此替换。
+
+```bash
+PROJ="/Volumes/NhgWork/01-work/99-我的资料/MyProgram/001-Deskflow"
+QTDIR="$PROJ/Qt"
+```
+
 | 依赖 | 来源 | 说明 |
 |---|---|---|
-| Qt ≥ 6.7 | **aqtinstall** | `pip install aqtinstall`；`aqt install-qt mac desktop 6.12.1 clang_64 --archives qtbase qtdeclarative qtsvg qttools qttranslations --outputdir ~/Qt` |
+| Qt ≥ 6.7 | **aqtinstall** | `pip install aqtinstall`；`aqt install-qt mac desktop 6.12.1 clang_64 --archives qtbase qtdeclarative qtsvg qttools qttranslations --outputdir "$QTDIR"` |
 | CMake | **PyPI wheel** | 下载 `cmake-4.5.1-py3-none-macosx_10_10_universal2.whl` 后 `unzip` 手动取二进制 |
 | Ninja | pip | `pip install ninja` |
 | OpenSSL ≥ 3.0 | 已有即可 | 需要**静态库**（Apple 平台 `set(OPENSSL_USE_STATIC_LIBS TRUE)`）；macOS 自带的是 LibreSSL，不满足 |
@@ -78,22 +86,27 @@ Homebrew 现在**没有 x86_64 macOS 的 bottle**（`qt`、`cmake`、`openssl@3`
 > `aqt list-qt mac desktop --archives 6.12.1 clang_64` 可列出全部 archive。
 > 版本对齐依据：上游 CI `.github/workflows/continuous-integration.yml` 用 `qt-version: 6.12`。
 
-**Qt 务必装在永久位置**（如 `~/Qt`），**不要放 `/tmp`** —— `/tmp` 会被系统清理，
-app 重启后即失效。
+**Qt 务必装在永久位置**，**不要放 `/tmp`** —— `/tmp` 会被系统清理，app 重启后即失效。
+本机装在 `$PROJ/Qt`（外置卷）。
 
 ---
 
 ## 3. 编译
 
 ```bash
+cd "$PROJ/deskflow-src"
 cmake -S . -B build-ninja -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=$HOME/Qt/6.12.1/macos \
+  -DCMAKE_PREFIX_PATH="$QTDIR/6.12.1/macos" \
   -DAPPLE_CODESIGN_DEV="Deskflow Local Dev" \
   -DBUILD_INSTALLER=OFF \
   -DSKIP_BUILD_TESTS=ON
 ninja -C build-ninja -j8      # 8 线程约 3 分钟
 ```
+
+> ⚠️ 改了 `CMAKE_PREFIX_PATH` 就必须**清空 build 目录重新 configure**，
+> CMake 会缓存 `find_file` 的结果（`_QT_QM_FILE` / `DEPLOYQT` 等），不会自动跟着变。
+> 本机 Qt 从 `~/Qt` 迁到 `$PROJ/Qt` 后就是这样踩的坑。
 
 **必须指定 `-G Ninja`** —— 默认生成 Unix Makefiles，没有 `build.ninja`。
 
@@ -188,22 +201,64 @@ TCC 存的是 **csreq（代码签名要求）**。新旧版本的 core 签名 id
 解法：**换全新路径 + 全新 bundle id**，让 TCC 无法复用旧记录：
 
 ```bash
-cp -R build-ninja/bin/Deskflow.app "/Applications/Deskflow-TIS.app"
+APP="$PROJ/Deskflow-TIS.app"
+cp -R build-ninja/bin/Deskflow.app "$APP"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier org.deskflow.deskflow.tis" \
-  "/Applications/Deskflow-TIS.app/Contents/Info.plist"
+  "$APP/Contents/Info.plist"
 # 改 bundle id 后必须重签
 codesign --force --deep --options runtime \
   --entitlements src/apps/res/entitlements-dev.plist \
-  --sign "Deskflow Local Dev" "/Applications/Deskflow-TIS.app"
+  --sign "Deskflow Local Dev" "$APP"
 ```
 
 验证 csreq 是否可满足：
 
 ```bash
-codesign -d -r- "/Applications/Deskflow-TIS.app/Contents/MacOS/deskflow-core" | tail -1
+codesign -d -r- "$APP/Contents/MacOS/deskflow-core" | tail -1
 codesign --verify --strict -R='identifier "deskflow-core" and certificate leaf = H"<你的证书SHA1>"' \
-  "/Applications/Deskflow-TIS.app/Contents/MacOS/deskflow-core"   # 无输出 = 满足
+  "$APP/Contents/MacOS/deskflow-core"   # 无输出 = 满足
 ```
+
+> ⚠️ 改 bundle id 后**必须重签**，否则 bundle 的封印与 Info.plist 不一致，
+> `codesign --verify` 会失败。
+>
+> ⚠️ **换了路径之后要重新在系统设置里授权**：辅助功能的授权是按
+> **responsible process（bundle id）** 匹配的，bundle id 没变则授权保留；
+> 但如果 macOS 弹出了「想要控制这台电脑吗」，说明它按新路径重新要了一次，
+> 在「辅助功能」「输入监控」里重新添加 `$APP` 即可。
+
+---
+
+## 5.3 本机安装布局（2026-12-09 迁移后）
+
+全部集中在 `001-Deskflow` 目录：
+
+```
+001-Deskflow/
+├── Deskflow-TIS.app/          ← 补丁版程序本体（1.27.0.9999，自包含 Qt，直接双击启动）
+├── backup/
+│   └── Deskflow.official-1.27.0.app/   ← 官方 1.27.0，回退用
+├── deskflow-src/              ← git 仓库（含本补丁 + 构建文档）
+├── deskflow-tis-fix/          ← 原始补丁 diff + master 源码快照
+├── Qt/                        ← Qt 6.12.1 clang_64（仅编译用）
+└── aqtinstall.log             ← Qt 安装日志
+```
+
+**运行期配置仍在用户目录**（不要动）：
+
+| 用途 | 路径 |
+|---|---|
+| 主配置 | `~/Library/Deskflow/Deskflow.conf` |
+| 服务端拓扑 | `~/Library/Deskflow/deskflow-server.conf` |
+| TLS 证书 | `~/Library/Deskflow/tls/deskflow.pem` |
+| 受信客户端指纹 | `~/Library/Deskflow/tls/trusted-clients` |
+| 日志 | `~/deskflow.log` |
+| 自签名证书 | `~/Library/Deskflow/deskflow-dev.{key,crt}` |
+
+> ⚠️ **外置卷不被 Spotlight 索引**（`mdutil -s /Volumes/NhgWork` →
+> `Indexing and searching disabled`），所以 **Cmd+空格搜不到这个 app**，
+> 只能从 Finder 里双击启动。LaunchServices 里的注册是有的，
+> 用 `open -a Deskflow-TIS` 可以启动。
 
 ---
 
