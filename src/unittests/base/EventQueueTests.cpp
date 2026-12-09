@@ -67,4 +67,13 @@ void EventQueueTests::archTime_twentyMsApart_measuresTheGap()
   QVERIFY(elapsed < 0.5);
 }
 
+void EventQueueTests::waitForReady_loopSignalledBeforeWait_returns()
+{
+  EventQueue events;
+  events.addEvent(Event(EventTypes::Quit));
+  events.loop();
+
+  events.waitForReady();
+}
+
 QTEST_MAIN(EventQueueTests)
