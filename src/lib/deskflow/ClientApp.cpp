@@ -74,6 +74,22 @@ ClientApp::ClientApp(IEventQueue *events, const QString &processName) : App(even
   // do nothing
 }
 
+ClientApp::~ClientApp()
+{
+  cancelRestartTimer();
+}
+
+void ClientApp::cancelRestartTimer()
+{
+  if (m_restartTimer == nullptr)
+    return;
+
+  auto *timer = m_restartTimer;
+  m_restartTimer = nullptr;
+  getEvents()->removeHandlers(timer);
+  getEvents()->deleteTimer(timer);
+}
+
 void ClientApp::parseArgs()
 {
   m_autoDiscoverServer = Settings::value(Settings::Client::AutoServerDiscovery).toBool();
@@ -194,6 +210,8 @@ void ClientApp::closeClientComputer(deskflow::Computer *computer)
 void ClientApp::handleClientRestart(const Event &, EventQueueTimer *timer)
 {
   // discard old timer
+  if (m_restartTimer == timer)
+    m_restartTimer = nullptr;
   getEvents()->deleteTimer(timer);
   getEvents()->removeHandler(EventTypes::Timer, timer);
 
@@ -205,14 +223,20 @@ void ClientApp::scheduleClientRestart(double retryTime)
 {
   LOG_DEBUG("retry in %.0f seconds", retryTime);
   ipcSendToClient("retryIn", QString::number(retryTime, 'f', 0));
+  // Never keep more than one pending restart: a success must cancel it.
+  cancelRestartTimer();
   // install a timer and handler to retry later
   EventQueueTimer *timer = getEvents()->newOneShotTimer(retryTime, nullptr);
+  m_restartTimer = timer;
   getEvents()->addHandler(EventTypes::Timer, timer, [this, timer](const auto &e) { handleClientRestart(e, timer); });
 }
 
 void ClientApp::handleClientConnected()
 {
   LOG_DEBUG("connected to server");
+  // A failure scheduled before this success must not re-run discovery and
+  // reconnect an already live client.
+  cancelRestartTimer();
   ipcSendConnectionState(deskflow::core::ConnectionState::Connected);
   // Reset server index on successful connection
   m_currentServerIndex = 0;

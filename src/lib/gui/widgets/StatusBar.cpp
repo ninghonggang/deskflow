@@ -84,6 +84,10 @@ StatusBar::StatusBar(QWidget *parent)
 // clang-format off
 void StatusBar::setStatus(ConnectionState connectionState, ProcessState processState, bool isServer)
 {
+  // A retry timeout may already be queued when the core reports Connected.
+  // Remember whether the connecting label is actually current so that the
+  // queued callback cannot overwrite the connected text afterwards.
+  m_isConnecting = (processState == ProcessState::Started && connectionState == ConnectionState::Connecting);
   if (m_retryTimer->isActive())
     m_retryTimer->stop();
   setSecurityIconVisible(false);
@@ -306,6 +310,10 @@ void StatusBar::updateText()
 
 void StatusBar::updateTimerLabel()
 {
+  // A timeout queued just before Connected must not relabel a live connection.
+  if (!m_isConnecting)
+    return;
+
   QString text;
   if (m_connectionInterval < 2 || !Settings::value(Settings::Client::DynamicConnectionRetry).toBool()) {
     text = tr("%1 is connecting...").arg(kAppName);

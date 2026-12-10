@@ -10,6 +10,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 
 #include <fstream>
@@ -19,9 +20,11 @@ namespace {
 std::string writeFile(const QString &dir, const QString &name, const std::string &content)
 {
   const QString path = dir + QDir::separator() + name;
-  std::ofstream out(path.toStdString(), std::ios::binary);
-  out.write(content.data(), static_cast<std::streamsize>(content.size()));
-  return path.toStdString();
+  QFile out(path);
+  if (!out.open(QIODevice::WriteOnly))
+    return {};
+  out.write(content.data(), static_cast<qint64>(content.size()));
+  return path.toUtf8().toStdString();
 }
 
 } // namespace
@@ -105,17 +108,21 @@ void FileClipTests::stagedFilesSurviveWriter()
   // the clipboard's file URL / CF_HDROP points at something that still exists.
   QTemporaryDir source;
   QTemporaryDir staging;
-  const auto path = writeFile(source.path(), "keep-me.txt", "must survive");
+  const QString name = QString::fromUtf8("中文-保留.txt");
+  const auto path = writeFile(source.path(), name, "must survive");
+  QVERIFY(!path.empty());
   const auto payload = deskflow::fileclip::pack({path});
   QVERIFY(!payload.empty());
 
-  const auto staged = deskflow::fileclip::stage(payload, staging.path().toStdString());
+  const auto staged = deskflow::fileclip::stage(payload, staging.path().toUtf8().toStdString());
   QCOMPARE(staged.size(), static_cast<size_t>(1));
-  QVERIFY2(QFile::exists(QString::fromStdString(staged[0])), "staged file must exist after stage() returns");
+  const auto stagedPath = QString::fromUtf8(staged[0].c_str(), static_cast<int>(staged[0].size()));
+  QVERIFY2(QFile::exists(stagedPath), "staged file must exist after stage() returns");
+  QCOMPARE(QFileInfo(stagedPath).fileName(), name);
 
-  std::ifstream in(staged[0], std::ios::binary);
-  const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  QCOMPARE(content, std::string("must survive"));
+  QFile in(stagedPath);
+  QVERIFY(in.open(QIODevice::ReadOnly));
+  QCOMPARE(in.readAll().toStdString(), std::string("must survive"));
 }
 
 QTEST_MAIN(FileClipTests)

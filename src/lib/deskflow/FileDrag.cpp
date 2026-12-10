@@ -12,6 +12,7 @@
 #include "base/Log.h"
 
 #include <QStandardPaths>
+#include <QString>
 
 #include <algorithm>
 #include <set>
@@ -116,6 +117,23 @@ std::string uniqueName(const std::string &name, std::set<std::string> &used)
 }
 
 } // namespace
+
+fs::path pathFromUtf8(const std::string &utf8)
+{
+#if defined(Q_OS_WIN)
+  // MSVC's std::filesystem treats narrow strings as the system ANSI code
+  // page, so UTF-8 bytes must go through the wide-path overload.
+  return fs::path(QString::fromUtf8(utf8.c_str(), static_cast<int>(utf8.size())).toStdWString());
+#else
+  return fs::path(utf8);
+#endif
+}
+
+std::string utf8FromPath(const fs::path &path)
+{
+  const auto u8 = path.u8string();
+  return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+}
 
 //
 // Manifest
@@ -320,7 +338,7 @@ bool isSafeLinkTarget(const std::string &linkPath, const std::string &target)
   return up < depth;
 }
 
-Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::string> &sourcePaths, bool recursive)
+Manifest buildManifest(const std::vector<std::string> &paths, std::vector<fs::path> &sourcePaths, bool recursive)
 {
   Manifest m;
   sourcePaths.clear();
@@ -332,13 +350,14 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::s
     m.entries.push_back(
         {std::move(rel), size, type, type == EntryType::Symlink ? uint16_t(0) : mode, std::move(target)}
     );
-    sourcePaths.push_back(source.string());
+    sourcePaths.push_back(source);
   };
 
   for (const auto &p : paths) {
     std::error_code ec;
-    const auto status = fs::symlink_status(p, ec);
-    const auto name = fs::path(p).filename().string();
+    const auto source = pathFromUtf8(p);
+    const auto status = fs::symlink_status(source, ec);
+    const auto name = utf8FromPath(source.filename());
     if (ec || !isSafeFileName(name) || (!fs::is_regular_file(status) && !fs::is_directory(status))) {
       LOG_INFO("file drag: skipping \"%s\"", p.c_str());
       continue;
@@ -348,15 +367,15 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::s
     if (fs::is_regular_file(status)) {
       const auto size = fs::file_size(p, ec);
       if (!ec)
-        add(top, p, EntryType::File, size, status);
+        add(top, source, EntryType::File, size, status);
       continue;
     }
 
     // folder: walk it, parents before children, in a stable order
-    add(top, p, EntryType::Directory, 0, status);
+    add(top, source, EntryType::Directory, 0, status);
     if (!recursive)
       continue;
-    std::vector<fs::path> pending = {fs::path(p)};
+    std::vector<fs::path> pending = {source};
     std::vector<std::string> pendingRel = {top};
     while (!pending.empty() && m.entries.size() < kMaxEntries) {
       const fs::path dir = pending.back();
@@ -377,7 +396,7 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::s
 
       std::vector<std::pair<fs::path, std::string>> subdirs;
       for (const auto &child : children) {
-        const auto childName = child.path().filename().string();
+        const auto childName = utf8FromPath(child.path().filename());
         const std::string rel = dirRel + "/" + childName;
         const auto childStatus = child.symlink_status(ec);
         if (ec || !isSafeRelativePath(rel)) {
@@ -394,7 +413,7 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::s
           subdirs.emplace_back(child.path(), rel);
         } else if (fs::is_symlink(childStatus)) {
           // relative links inside the item (e.g. framework "Versions/Current")
-          auto target = fs::read_symlink(child.path(), ec).string();
+          auto target = utf8FromPath(fs::read_symlink(child.path(), ec));
           if (!ec && isSafeLinkTarget(rel, target))
             add(rel, child.path(), EntryType::Symlink, 0, childStatus, std::move(target));
           else
@@ -421,7 +440,7 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::s
 // FileReader
 //
 
-FileReader::FileReader(std::vector<std::string> sourcePaths, Manifest manifest)
+FileReader::FileReader(std::vector<fs::path> sourcePaths, Manifest manifest)
     : m_paths(std::move(sourcePaths)),
       m_manifest(std::move(manifest))
 {
@@ -445,7 +464,7 @@ std::optional<FileReader::Chunk> FileReader::next()
   if (!m_file.is_open()) {
     m_file.open(m_paths[m_index], std::ios::binary);
     if (!m_file)
-      throw std::runtime_error("cannot open " + m_paths[m_index]);
+      throw std::runtime_error("cannot open " + utf8FromPath(m_paths[m_index]));
     m_offset = 0;
   }
 
@@ -457,7 +476,7 @@ std::optional<FileReader::Chunk> FileReader::next()
   if (want > 0) {
     m_file.read(chunk.data.data(), static_cast<std::streamsize>(want));
     if (static_cast<size_t>(m_file.gcount()) != want)
-      throw std::runtime_error("file shrank while sending: " + m_paths[m_index]);
+      throw std::runtime_error("file shrank while sending: " + utf8FromPath(m_paths[m_index]));
   }
   m_offset += want;
 
@@ -518,7 +537,7 @@ bool FileWriter::open()
 
 fs::path FileWriter::entryPath(uint32_t index) const
 {
-  return m_dir / m_manifest.entries.at(index).path;
+  return m_dir / pathFromUtf8(m_manifest.entries.at(index).path);
 }
 
 bool FileWriter::isFinished(uint32_t index) const

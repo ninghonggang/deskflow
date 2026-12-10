@@ -68,6 +68,7 @@ private:
   bool m_encrypted = false;
   QString m_securityLevel;
   int m_connectionInterval = -1;
+  bool m_isConnecting = false;
   QTimer *m_retryTimer = nullptr;
   QTimer *m_clipboardSendingTimer = nullptr;
   QTimer *m_clipboardReceivingTimer = nullptr;

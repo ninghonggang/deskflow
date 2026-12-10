@@ -76,6 +76,74 @@ HANDLE makeDropFiles(const std::vector<std::string> &paths)
   return handle;
 }
 
+// Explorer uses Shell IDList Array (not just CF_HDROP) to keep pasted items
+// selected. Without it a paste from another app copies the files but leaves
+// no selection, unlike a native Explorer copy/paste.
+HANDLE makeShellIdList(const std::vector<std::string> &paths)
+{
+  if (paths.empty())
+    return nullptr;
+
+  std::vector<ITEMIDLIST *> pidls;
+  pidls.reserve(paths.size());
+  for (const auto &path : paths) {
+    const auto wide = QString::fromUtf8(path.c_str(), static_cast<int>(path.size())).toStdWString();
+    ITEMIDLIST *pidl = ILCreateFromPathW(wide.c_str());
+    if (pidl == nullptr) {
+      for (auto *created : pidls)
+        ILFree(created);
+      return nullptr;
+    }
+    pidls.push_back(pidl);
+  }
+
+  constexpr UINT kEmptyPidlSize = sizeof(USHORT);
+  const UINT headerSize = sizeof(UINT) + static_cast<UINT>(pidls.size() + 1) * sizeof(UINT);
+  UINT total = headerSize + kEmptyPidlSize;
+  for (const auto *pidl : pidls)
+    total += ILGetSize(pidl);
+
+  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, total);
+  if (handle == nullptr) {
+    for (auto *pidl : pidls)
+      ILFree(pidl);
+    return nullptr;
+  }
+
+  auto *cidl = static_cast<CIDA *>(GlobalLock(handle));
+  if (cidl == nullptr) {
+    GlobalFree(handle);
+    for (auto *pidl : pidls)
+      ILFree(pidl);
+    return nullptr;
+  }
+  ZeroMemory(cidl, total);
+  auto *base = reinterpret_cast<char *>(cidl);
+  cidl->cidl = static_cast<UINT>(pidls.size());
+
+  UINT offset = headerSize;
+  cidl->aoffset[0] = offset; // parent: empty desktop pidl
+  const USHORT emptyPidl = 0;
+  std::memcpy(base + offset, &emptyPidl, sizeof(emptyPidl));
+  offset += kEmptyPidlSize;
+
+  for (size_t i = 0; i < pidls.size(); ++i) {
+    cidl->aoffset[i + 1] = offset;
+    const UINT size = ILGetSize(pidls[i]);
+    std::memcpy(base + offset, pidls[i], size);
+    offset += size;
+    ILFree(pidls[i]);
+  }
+  GlobalUnlock(handle);
+  return handle;
+}
+
+UINT shellIdListFormat()
+{
+  static const UINT format = RegisterClipboardFormatW(L"Shell IDList Array");
+  return format;
+}
+
 } // namespace
 
 //
@@ -171,6 +239,9 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
     HANDLE handle = makeDropFiles(paths);
     if (handle != nullptr)
       m_facade->write(handle, CF_HDROP);
+    HANDLE shellIdList = makeShellIdList(paths);
+    if (shellIdList != nullptr)
+      m_facade->write(shellIdList, shellIdListFormat());
     return;
   }
 

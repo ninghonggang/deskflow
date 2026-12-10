@@ -27,7 +27,7 @@ class ClientApp : public App
 {
 public:
   explicit ClientApp(IEventQueue *events, const QString &processName = QString());
-  ~ClientApp() override = default;
+  ~ClientApp() override;
 
   //
   // IApp overrides
@@ -88,6 +88,7 @@ private:
   ISocketFactory *getSocketFactory() const;
   NetworkAddress &getCurrentServerAddress();
   void tryNextServer();
+  void cancelRestartTimer();
 
   bool m_suspended = false;
   bool m_autoDiscoverServer = false;
@@ -97,4 +98,5 @@ private:
   size_t m_currentServerIndex = 0;
   size_t m_lastServerAddressIndex = 0;
   uint m_retryCount = 0;
+  EventQueueTimer *m_restartTimer = nullptr;
 };

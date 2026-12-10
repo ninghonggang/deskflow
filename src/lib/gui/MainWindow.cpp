@@ -1336,6 +1336,11 @@ void MainWindow::updateTimeoutDelay(int newDelay)
 
 void MainWindow::serverDiscoveryStatus(const QString &status)
 {
+  // A stale retry can re-run discovery after the client is already connected.
+  // Do not let it reintroduce the discovery label over a live connection.
+  if (m_coreProcess.connectionState() == ConnectionState::Connected)
+    return;
+
   if (status == QStringLiteral("searching")) {
     m_statusBar->showDiscoveryStatus(tr("Discovering server on the local network..."));
     return;

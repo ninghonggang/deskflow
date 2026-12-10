@@ -68,7 +68,7 @@ std::string pack(const std::vector<std::string> &paths)
   if (paths.empty())
     return {};
 
-  std::vector<std::string> sources;
+  std::vector<std::filesystem::path> sources;
   const auto manifest = filedrag::buildManifest(paths, sources);
   if (manifest.entries.empty())
     return {};
@@ -210,7 +210,7 @@ std::vector<std::string> stage(const std::string &payload, const std::string &st
   const uint32_t id = counter.fetch_add(1);
 
   const auto root = stagingRoot.empty() ? stagingDirectory() : stagingRoot;
-  filedrag::FileWriter writer(root, id, *manifest);
+  filedrag::FileWriter writer(filedrag::pathFromUtf8(root), id, *manifest);
   if (!writer.open()) {
     LOG_ERR("file clip: cannot create staging directory");
     return {};

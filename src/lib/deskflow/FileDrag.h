@@ -170,6 +170,13 @@ bool isSafeRelativePath(const std::string &path);
 //! item (the first component of \p linkPath).
 bool isSafeLinkTarget(const std::string &linkPath, const std::string &target);
 
+//! Convert a UTF-8 path (as used in manifests and clipboard payloads) to a
+//! native filesystem path. Windows needs the wide-path form for non-ASCII names.
+std::filesystem::path pathFromUtf8(const std::string &utf8);
+
+//! Native path to UTF-8 bytes for manifests and logs.
+std::string utf8FromPath(const std::filesystem::path &path);
+
 /*!
 Builds a manifest from local paths: regular files, and folders with all
 their contents. Symlinks inside folders are kept when isSafeLinkTarget()
@@ -179,14 +186,14 @@ items with the same name get " 2", " 3", ... appended.
 */
 // With recursive=false, only the dragged items are inspected, so a folder
 // promise can start before walking its contents.
-Manifest
-buildManifest(const std::vector<std::string> &paths, std::vector<std::string> &sourcePaths, bool recursive = true);
+Manifest buildManifest(const std::vector<std::string> &paths, std::vector<std::filesystem::path> &sourcePaths,
+                       bool recursive = true);
 
 //! Reads the files of a manifest in order, one chunk at a time.
 class FileReader
 {
 public:
-  FileReader(std::vector<std::string> sourcePaths, Manifest manifest);
+  FileReader(std::vector<std::filesystem::path> sourcePaths, Manifest manifest);
 
   struct Chunk
   {
@@ -207,7 +214,7 @@ public:
 private:
   void skipDirectories();
 
-  std::vector<std::string> m_paths;
+  std::vector<std::filesystem::path> m_paths;
   Manifest m_manifest;
   size_t m_index = 0;
   uint64_t m_offset = 0;
