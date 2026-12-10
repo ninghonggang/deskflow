@@ -27,34 +27,69 @@ namespace {
 // Carbon pasteboard flavor carrying a UTF-8 "file:///..." URL.
 constexpr const char *kFileURLFlavor = "public.file-url";
 
+// Resolve a file:// URL from the pasteboard to a POSIX path.
+// Finder puts a *file reference URL* (file:///.file/id=NNN.NNN) on the
+// clipboard, not a path URL. QUrl::toLocalFile() blindly returns
+// "/.file/id=NNN.NNN" which does not exist, so the file gets skipped by
+// FileDrag::buildManifest(). CFURL resolves both reference and path URLs.
+std::string resolveFileURL(const char *bytes, CFIndex length)
+{
+  std::string path;
+  CFStringRef text = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(bytes), length,
+                                             kCFStringEncodingUTF8, false);
+  if (text == nullptr)
+    return path;
+
+  CFURLRef url = CFURLCreateWithString(kCFAllocatorDefault, text, nullptr);
+  if (url != nullptr) {
+    CFStringRef posix = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+    if (posix != nullptr) {
+      const auto maxBytes = CFStringGetMaximumSizeForEncoding(CFStringGetLength(posix), kCFStringEncodingUTF8) + 1;
+      std::vector<char> buffer(maxBytes);
+      if (CFStringGetCString(posix, buffer.data(), static_cast<CFIndex>(buffer.size()), kCFStringEncodingUTF8))
+        path.assign(buffer.data());
+      CFRelease(posix);
+    }
+    CFRelease(url);
+  }
+  CFRelease(text);
+
+  // unresolved reference URL (file was deleted) is useless downstream
+  if (path.rfind("/.file/id=", 0) == 0)
+    return {};
+  return path;
+}
+
 // Read all public.file-url items from the pasteboard as local paths.
-std::vector<std::string> readFileURLs(PasteboardRef pboard, const __CFArray *flavors)
+std::vector<std::string> readFileURLs(PasteboardRef pboard)
 {
   std::vector<std::string> paths;
-  if (pboard == nullptr || flavors == nullptr)
+  if (pboard == nullptr)
     return paths;
 
-  PasteboardItemID item = 0;
+  ItemCount count = 0;
+  if (PasteboardGetItemCount(pboard, &count) != noErr)
+    return paths;
+
   // Pasteboard item indices are 1-based on macOS; index 0 never exists.
-  if (PasteboardGetItemIdentifier(pboard, (CFIndex)1, &item) != noErr)
-    return paths;
+  // Finder uses one item per copied file, so walk all of them.
+  for (ItemCount index = 1; index <= count; ++index) {
+    PasteboardItemID item = 0;
+    if (PasteboardGetItemIdentifier(pboard, index, &item) != noErr)
+      continue;
 
-  CFStringRef type = CFStringCreateWithCString(kCFAllocatorDefault, kFileURLFlavor, kCFStringEncodingUTF8);
-  const bool present = CFArrayContainsValue(flavors, CFRangeMake(0, CFArrayGetCount(flavors)), type);
-  CFRelease(type);
-  if (!present)
-    return paths;
+    CFDataRef data = nullptr;
+    if (PasteboardCopyItemFlavorData(pboard, item, CFSTR("public.file-url"), &data) != noErr || data == nullptr)
+      continue;
 
-  CFDataRef data = nullptr;
-  if (PasteboardCopyItemFlavorData(pboard, item, CFSTR("public.file-url"), &data) != noErr || data == nullptr)
-    return paths;
-
-  const auto bytes = reinterpret_cast<const char *>(CFDataGetBytePtr(data));
-  const auto length = static_cast<int>(CFDataGetLength(data));
-  const QUrl url(QString::fromUtf8(bytes, length));
-  if (url.isLocalFile())
-    paths.push_back(url.toLocalFile().toStdString());
-  CFRelease(data);
+    const auto resolved = resolveFileURL(reinterpret_cast<const char *>(CFDataGetBytePtr(data)),
+                                         CFDataGetLength(data));
+    CFRelease(data);
+    if (!resolved.empty()) {
+      LOG_INFO("file clip: resolved copied file \"%s\"", resolved.c_str());
+      paths.push_back(resolved);
+    }
+  }
   return paths;
 }
 
@@ -258,15 +293,7 @@ std::string OSXClipboard::get(Format format) const
     return {};
 
   if (format == IClipboard::Format::FileList) {
-    // m_flavors is populated by open()/findConverter(); ensure it is ready.
-    if (!m_flavors) {
-      PasteboardItemID item = 0;
-      CFArrayRef flavors = nullptr;
-      if (PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item) == noErr &&
-          PasteboardCopyItemFlavors(m_pboard, item, &flavors) == noErr)
-        m_flavors.reset(flavors);
-    }
-    const auto paths = readFileURLs(m_pboard, m_flavors.get());
+    const auto paths = readFileURLs(m_pboard);
     if (paths.empty())
       return {};
     return deskflow::fileclip::pack(paths);

@@ -20,6 +20,7 @@ private Q_SLOTS:
   void add_gif_offeredUnderStandardAndQtTypes();
   void add_jpeg_sentAsJpegNotPng();
   void fileList_hasAndGet();
+  void fileList_multipleItems();
 
 private:
   Log m_log;

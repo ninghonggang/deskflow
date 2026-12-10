@@ -146,4 +146,47 @@ void OSXClipboardTests::fileList_hasAndGet()
   clipboard.close();
 }
 
+void OSXClipboardTests::fileList_multipleItems()
+{
+  // Finder puts one pasteboard item per copied file. Reading only item 1
+  // silently drops all but the first file.
+  PasteboardRef pasteboard = nullptr;
+  QVERIFY(PasteboardCreate(kPasteboardClipboard, &pasteboard) == noErr);
+  PasteboardClear(pasteboard);
+  const char *urls[] = {"file:///etc/hosts", "file:///etc/passwd"};
+  for (int i = 0; i < 2; ++i) {
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(urls[i]),
+                                  static_cast<CFIndex>(std::strlen(urls[i])));
+    QVERIFY(data != nullptr);
+    QVERIFY(PasteboardPutItemFlavor(pasteboard, (PasteboardItemID)(i + 1), CFSTR("public.file-url"), data,
+                                    kPasteboardFlavorNoFlags) == noErr);
+    CFRelease(data);
+  }
+  PasteboardSynchronize(pasteboard);
+  CFRelease(pasteboard);
+
+  OSXClipboard clipboard;
+  QVERIFY(clipboard.open(0));
+  const auto payload = clipboard.get(IClipboard::Format::FileList);
+  QVERIFY2(payload.substr(0, 4) == "DFLP", "FileList payload must start with the DFLP magic");
+  // DFLP header: magic(4) + version(4) + manifestSize(4); manifest then count(4).
+  // With two files the payload must be noticeably larger than the single-file case.
+  const char *single = "file:///etc/hosts";
+  PasteboardRef one = nullptr;
+  QVERIFY(PasteboardCreate(kPasteboardClipboard, &one) == noErr);
+  PasteboardClear(one);
+  CFDataRef d = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(single),
+                             static_cast<CFIndex>(std::strlen(single)));
+  PasteboardPutItemFlavor(one, (PasteboardItemID)1, CFSTR("public.file-url"), d, kPasteboardFlavorNoFlags);
+  CFRelease(d);
+  PasteboardSynchronize(one);
+  CFRelease(one);
+  OSXClipboard oneClipboard;
+  QVERIFY(oneClipboard.open(0));
+  const auto onePayload = oneClipboard.get(IClipboard::Format::FileList);
+  QVERIFY2(payload.size() > onePayload.size(), "multi-file pasteboard must pack both files");
+  oneClipboard.close();
+  clipboard.close();
+}
+
 QTEST_MAIN(OSXClipboardTests)
