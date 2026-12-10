@@ -13,6 +13,7 @@
 #include "platform/OSXClipboardUTF8Converter.h"
 
 #include <cstdlib>
+#include <cstring>
 
 #include <QDataStream>
 #include <QtEndian>
@@ -116,6 +117,33 @@ void OSXClipboardTests::add_jpeg_sentAsJpegNotPng()
   QVERIFY(clipboard.has(IClipboard::Format::JPEG));
   QVERIFY(!clipboard.has(IClipboard::Format::PNG));
   QVERIFY(!clipboard.has(IClipboard::Format::Bitmap));
+}
+
+void OSXClipboardTests::fileList_hasAndGet()
+{
+  // Simulate Finder copying a file: write a public.file-url flavor onto the
+  // pasteboard at item index 1 (macOS pasteboard items are 1-based). This
+  // regresses the bug where FileList was read from index 0 and never found.
+  PasteboardRef pasteboard = nullptr;
+  QVERIFY(PasteboardCreate(kPasteboardClipboard, &pasteboard) == noErr);
+  PasteboardClear(pasteboard);
+  const char *url = "file:///etc/hosts";
+  CFDataRef data = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(url),
+                                static_cast<CFIndex>(std::strlen(url)));
+  QVERIFY(data != nullptr);
+  PasteboardItemID item = (PasteboardItemID)1;
+  QVERIFY(PasteboardPutItemFlavor(pasteboard, item, CFSTR("public.file-url"), data, kPasteboardFlavorNoFlags) == noErr);
+  CFRelease(data);
+  PasteboardSynchronize(pasteboard);
+  CFRelease(pasteboard);
+
+  OSXClipboard clipboard;
+  QVERIFY(clipboard.open(0));
+  QVERIFY2(clipboard.has(IClipboard::Format::FileList), "has(FileList) must detect a copied file URL");
+  const auto payload = clipboard.get(IClipboard::Format::FileList);
+  QVERIFY2(payload.size() >= 4, "FileList payload must start with the DFLP magic");
+  QCOMPARE(payload.substr(0, 4), std::string("DFLP"));
+  clipboard.close();
 }
 
 QTEST_MAIN(OSXClipboardTests)

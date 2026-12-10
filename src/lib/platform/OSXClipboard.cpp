@@ -35,7 +35,8 @@ std::vector<std::string> readFileURLs(PasteboardRef pboard, const __CFArray *fla
     return paths;
 
   PasteboardItemID item = 0;
-  if (PasteboardGetItemIdentifier(pboard, 0, &item) != noErr)
+  // Pasteboard item indices are 1-based on macOS; index 0 never exists.
+  if (PasteboardGetItemIdentifier(pboard, (CFIndex)1, &item) != noErr)
     return paths;
 
   CFStringRef type = CFStringCreateWithCString(kCFAllocatorDefault, kFileURLFlavor, kCFStringEncodingUTF8);
@@ -242,7 +243,7 @@ bool OSXClipboard::has(Format format) const
     return false;
   if (format == IClipboard::Format::FileList) {
     PasteboardItemID item = 0;
-    if (PasteboardGetItemIdentifier(m_pboard, 0, &item) != noErr)
+    if (PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item) != noErr)
       return false;
     PasteboardFlavorFlags flags = kPasteboardFlavorNoFlags;
     return PasteboardGetItemFlavorFlags(m_pboard, item, CFSTR("public.file-url"), &flags) == noErr;
@@ -261,7 +262,7 @@ std::string OSXClipboard::get(Format format) const
     if (!m_flavors) {
       PasteboardItemID item = 0;
       CFArrayRef flavors = nullptr;
-      if (PasteboardGetItemIdentifier(m_pboard, 0, &item) == noErr &&
+      if (PasteboardGetItemIdentifier(m_pboard, (CFIndex)1, &item) == noErr &&
           PasteboardCopyItemFlavors(m_pboard, item, &flavors) == noErr)
         m_flavors.reset(flavors);
     }

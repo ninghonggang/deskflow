@@ -19,6 +19,7 @@ private Q_SLOTS:
   void add_bitmap_offeredAsPng();
   void add_gif_offeredUnderStandardAndQtTypes();
   void add_jpeg_sentAsJpegNotPng();
+  void fileList_hasAndGet();
 
 private:
   Log m_log;
