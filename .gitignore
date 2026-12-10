@@ -8,6 +8,7 @@
 /build-ninja
 /build-clipboard
 /build-merged
+/build-autodiscover
 /dist
 /deps
 /tmp
