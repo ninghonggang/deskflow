@@ -63,6 +63,6 @@ std::string stagingDirectory();
 //! subdirectory of stagingDirectory(). Returns the paths of the top-level
 //! items on success. On any failure nothing is left behind and an empty list
 //! is returned. This is shared by the platform clipboard implementations.
-std::vector<std::string> stage(const std::string &payload);
+std::vector<std::string> stage(const std::string &payload, const std::string &stagingRoot = {});
 
 } // namespace deskflow::fileclip

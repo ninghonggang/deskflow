@@ -9,6 +9,7 @@
 #include "deskflow/FileDrag.h"
 
 #include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 
 #include <fstream>
@@ -95,6 +96,26 @@ void FileClipTests::rejectsTruncatedPayload()
 
   const auto truncated = payload.substr(0, payload.size() - 5);
   QVERIFY(!deskflow::fileclip::unpack(truncated).has_value());
+}
+
+void FileClipTests::stagedFilesSurviveWriter()
+{
+  // Regression: FileWriter deletes its staging folder on destruction (correct
+  // for drag-and-drop, wrong for clipboard). stage() must keep the files so
+  // the clipboard's file URL / CF_HDROP points at something that still exists.
+  QTemporaryDir source;
+  QTemporaryDir staging;
+  const auto path = writeFile(source.path(), "keep-me.txt", "must survive");
+  const auto payload = deskflow::fileclip::pack({path});
+  QVERIFY(!payload.empty());
+
+  const auto staged = deskflow::fileclip::stage(payload, staging.path().toStdString());
+  QCOMPARE(staged.size(), static_cast<size_t>(1));
+  QVERIFY2(QFile::exists(QString::fromStdString(staged[0])), "staged file must exist after stage() returns");
+
+  std::ifstream in(staged[0], std::ios::binary);
+  const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  QCOMPARE(content, std::string("must survive"));
 }
 
 QTEST_MAIN(FileClipTests)

@@ -488,7 +488,8 @@ FileWriter::FileWriter(fs::path stagingRoot, uint32_t transferId, Manifest manif
 
 FileWriter::~FileWriter()
 {
-  discard();
+  if (!m_keep)
+    discard();
 }
 
 bool FileWriter::open()

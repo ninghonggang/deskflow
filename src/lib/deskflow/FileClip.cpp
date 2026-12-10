@@ -195,7 +195,7 @@ std::string stagingDirectory()
   return (downloads + QStringLiteral("/Deskflow")).toStdString();
 }
 
-std::vector<std::string> stage(const std::string &payload)
+std::vector<std::string> stage(const std::string &payload, const std::string &stagingRoot)
 {
   const auto unpacked = unpack(payload);
   if (!unpacked)
@@ -209,7 +209,8 @@ std::vector<std::string> stage(const std::string &payload)
   static std::atomic<uint32_t> counter{0};
   const uint32_t id = counter.fetch_add(1);
 
-  filedrag::FileWriter writer(stagingDirectory(), id, *manifest);
+  const auto root = stagingRoot.empty() ? stagingDirectory() : stagingRoot;
+  filedrag::FileWriter writer(root, id, *manifest);
   if (!writer.open()) {
     LOG_ERR("file clip: cannot create staging directory");
     return {};
@@ -229,6 +230,10 @@ std::vector<std::string> stage(const std::string &payload)
     const auto u8 = writer.entryPath(static_cast<uint32_t>(index)).u8string();
     items.emplace_back(reinterpret_cast<const char *>(u8.data()), u8.size());
   }
+  // The pasteboard/CF_HDROP now points at these files; they must survive the
+  // writer's destruction until the user pastes. Orbit used this writer for
+  // drag-and-drop cleanup, where deleting on destruction was correct.
+  writer.keep();
   LOG_INFO("file clip: staged %zu item(s)", items.size());
   return items;
 }

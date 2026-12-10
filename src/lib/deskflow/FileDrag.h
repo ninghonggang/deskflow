@@ -237,6 +237,14 @@ public:
   //! Deletes the staging folder and everything in it.
   void discard();
 
+  //! Keeps the staging folder on disk after destruction.
+  //! Required for clipboard staging: files must outlive the writer so the
+  //! pasteboard can point at them until the user pastes.
+  void keep()
+  {
+    m_keep = true;
+  }
+
   const Manifest &manifest() const
   {
     return m_manifest;
@@ -260,6 +268,7 @@ private:
   std::ofstream m_out;
   uint32_t m_current = UINT32_MAX;
   uint32_t m_chunks = 0;
+  bool m_keep = false;
 };
 
 //! Default staging root, e.g. ~/Library/Caches/Deskflow/Drops on macOS.

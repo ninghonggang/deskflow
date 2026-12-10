@@ -18,6 +18,7 @@ private Q_SLOTS:
   void roundTripEmptyFile();
   void detectsCorruptedPayload();
   void rejectsTruncatedPayload();
+  void stagedFilesSurviveWriter();
 
 private:
   Log m_log;
