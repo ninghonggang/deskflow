@@ -47,6 +47,10 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   DisplayException.cpp
   DisplayException.h
   DisplayInvalidException.h
+  FileDrag.cpp
+  FileDrag.h
+  FileClip.cpp
+  FileClip.h
   IApp.h
   IClient.h
   IClipboard.cpp

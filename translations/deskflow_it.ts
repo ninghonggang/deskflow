@@ -643,6 +643,22 @@ Vuoi connetterti al server?
         <translation>uno dei seguenti IP:&lt;br/&gt;%1</translation>
     </message>
     <message>
+        <source>Discovering server on the local network...</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Multiple servers found; select the address manually</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server discovery unavailable; using the configured address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Discovered server: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>
 A bound IP is now invalid, you may need to restart the server.</source>
         <translation type="unfinished">

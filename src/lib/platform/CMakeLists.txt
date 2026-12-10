@@ -206,7 +206,7 @@ add_library(platform STATIC ${PLATFORM_SOURCES})
 target_link_libraries(platform PUBLIC client ${libs})
 
 if(WIN32)
-  target_link_libraries(platform PRIVATE Qt6::Gui)
+  target_link_libraries(platform PRIVATE Qt6::Gui shell32)
 endif()
 
 if(UNIX)

@@ -283,6 +283,7 @@ void MainWindow::connectSlots()
   connect(&m_coreProcess, &CoreProcess::unrecognisedClient, this, &MainWindow::handleUnrecognisedClient);
   connect(&m_coreProcess, &CoreProcess::connectionRefused, this, &MainWindow::handleConnectionRefused);
   connect(&m_coreProcess, &CoreProcess::retryIn, this, &MainWindow::updateTimeoutDelay);
+  connect(&m_coreProcess, &CoreProcess::serverDiscoveryStatus, this, &MainWindow::serverDiscoveryStatus);
   connect(&m_coreProcess, &CoreProcess::peerFingerprint, this, &MainWindow::handlePeerFingerprint);
   connect(&m_coreProcess, &CoreProcess::missingKeyboardLayouts, this, &MainWindow::handleMissingKeyboardLayouts);
 
@@ -414,8 +415,11 @@ void MainWindow::startCore()
     return;
   }
 
-  // Invalid client settings
-  if (m_coreProcess.mode() == CoreMode::Client && Settings::value(Settings::Client::RemoteHost).toString().isEmpty()) {
+  // Invalid client settings. An empty address is fine when automatic
+  // discovery is enabled: the core finds the server on the local network.
+  const bool autoDiscovery = Settings::value(Settings::Client::AutoServerDiscovery).toBool();
+  if (m_coreProcess.mode() == CoreMode::Client && !autoDiscovery &&
+      Settings::value(Settings::Client::RemoteHost).toString().isEmpty()) {
     qDebug().noquote() << "skipping core start, undefined remotehost";
     return;
   }
@@ -1014,6 +1018,8 @@ void MainWindow::coreConnectionStateChanged(ConnectionState state)
   if (state != ConnectionState::Connected) {
     secureSocket(false);
   } else {
+    // Connected: the discovery indicator has served its purpose.
+    m_statusBar->showDiscoveryStatus(QString());
     if (m_coreProcess.mode() == CoreMode::Client) {
       if (const auto host = ui->cbHostname->currentText(); !host.isEmpty()) {
         QStringList recentHosts = Settings::value(Settings::Client::RecentRemoteHosts).toStringList();
@@ -1267,7 +1273,8 @@ void MainWindow::toggleCanRunCore(bool enableButtons)
 void MainWindow::remoteHostChanged(const QString &newRemoteHost)
 {
   m_coreProcess.setAddress(newRemoteHost);
-  toggleCanRunCore(!newRemoteHost.isEmpty() && ui->rbModeClient->isChecked());
+  const bool autoDiscovery = Settings::value(Settings::Client::AutoServerDiscovery).toBool();
+  toggleCanRunCore((!newRemoteHost.isEmpty() || autoDiscovery) && ui->rbModeClient->isChecked());
   if (newRemoteHost.isEmpty()) {
     Settings::setValue(Settings::Client::RemoteHost);
   } else {
@@ -1327,6 +1334,38 @@ void MainWindow::updateTimeoutDelay(int newDelay)
   m_statusBar->setConnectionInterval(newDelay);
 }
 
+void MainWindow::serverDiscoveryStatus(const QString &status)
+{
+  if (status == QStringLiteral("searching")) {
+    m_statusBar->showDiscoveryStatus(tr("Discovering server on the local network..."));
+    return;
+  }
+  if (status == QStringLiteral("multiple")) {
+    m_statusBar->showDiscoveryStatus(tr("Multiple servers found; select the address manually"));
+    return;
+  }
+  if (status == QStringLiteral("socketError")) {
+    m_statusBar->showDiscoveryStatus(tr("Server discovery unavailable; using the configured address"));
+    return;
+  }
+  if (status.startsWith(QStringLiteral("found:"))) {
+    const auto address = status.mid(QStringLiteral("found:").size());
+    if (address.isEmpty()) {
+      return;
+    }
+    // Show what was discovered and pre-fill the host box so the user can see
+    // which server is in use. Block signals to avoid re-triggering discovery.
+    m_statusBar->showDiscoveryStatus(tr("Discovered server: %1").arg(address));
+    if (m_coreProcess.mode() == CoreMode::Client) {
+      QSignalBlocker hostnameBlocker(ui->cbHostname);
+      ui->cbHostname->setCurrentText(address);
+    }
+    return;
+  }
+  // Unknown status: clear the indicator rather than showing stale text.
+  m_statusBar->showDiscoveryStatus(QString());
+}
+
 void MainWindow::setHelpFilePath()
 {
   const QString appPath = QCoreApplication::applicationDirPath();
@@ -1365,5 +1404,13 @@ bool MainWindow::canRunCore() const
   const auto mode = m_coreProcess.mode();
   const bool isServer = mode == Settings::CoreMode::Server;
   const bool isClient = mode == Settings::CoreMode::Client;
-  return ((isServer || isClient) && (isClient && !ui->cbHostname->currentText().isEmpty()) || isServer);
+  if (isServer) {
+    return true;
+  }
+  if (!isClient) {
+    return false;
+  }
+  // With automatic discovery an address is optional.
+  const bool autoDiscovery = Settings::value(Settings::Client::AutoServerDiscovery).toBool();
+  return autoDiscovery || !ui->cbHostname->currentText().isEmpty();
 }

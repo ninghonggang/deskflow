@@ -9,6 +9,7 @@
 
 #include "arch/ArchException.h"
 #include "base/Log.h"
+#include "deskflow/FileClip.h"
 #include "platform/OSXClipboardBMPConverter.h"
 #include "platform/OSXClipboardHTMLConverter.h"
 #include "platform/OSXClipboardImageConverter.h"
@@ -17,7 +18,64 @@
 #include "platform/OSXClipboardUTF16Converter.h"
 #include "platform/OSXClipboardUTF8Converter.h"
 
+#include <QUrl>
+
 #include <algorithm>
+
+namespace {
+
+// Carbon pasteboard flavor carrying a UTF-8 "file:///..." URL.
+constexpr const char *kFileURLFlavor = "public.file-url";
+
+// Read all public.file-url items from the pasteboard as local paths.
+std::vector<std::string> readFileURLs(PasteboardRef pboard, const __CFArray *flavors)
+{
+  std::vector<std::string> paths;
+  if (pboard == nullptr || flavors == nullptr)
+    return paths;
+
+  PasteboardItemID item = 0;
+  if (PasteboardGetItemIdentifier(pboard, 0, &item) != noErr)
+    return paths;
+
+  CFStringRef type = CFStringCreateWithCString(kCFAllocatorDefault, kFileURLFlavor, kCFStringEncodingUTF8);
+  const bool present = CFArrayContainsValue(flavors, CFRangeMake(0, CFArrayGetCount(flavors)), type);
+  CFRelease(type);
+  if (!present)
+    return paths;
+
+  CFDataRef data = nullptr;
+  if (PasteboardCopyItemFlavorData(pboard, item, CFSTR("public.file-url"), &data) != noErr || data == nullptr)
+    return paths;
+
+  const auto bytes = reinterpret_cast<const char *>(CFDataGetBytePtr(data));
+  const auto length = static_cast<int>(CFDataGetLength(data));
+  const QUrl url(QString::fromUtf8(bytes, length));
+  if (url.isLocalFile())
+    paths.push_back(url.toLocalFile().toStdString());
+  CFRelease(data);
+  return paths;
+}
+
+// Write one file URL flavor per staged path.
+void writeFileURLs(PasteboardRef pboard, const std::vector<std::string> &paths)
+{
+  if (pboard == nullptr)
+    return;
+  for (const auto &path : paths) {
+    const QUrl url = QUrl::fromLocalFile(QString::fromStdString(path));
+    const QByteArray encoded = url.toString(QUrl::FullyEncoded).toUtf8();
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(encoded.constData()),
+                                  static_cast<CFIndex>(encoded.size()));
+    if (data != nullptr) {
+      PasteboardItemID item = 0;
+      PasteboardPutItemFlavor(pboard, item, CFSTR("public.file-url"), data, kPasteboardFlavorNoFlags);
+      CFRelease(data);
+    }
+  }
+}
+
+} // namespace
 
 //
 // OSXClipboard
@@ -109,6 +167,13 @@ void OSXClipboard::add(Format format, const std::string &data)
   if (m_pboard == nullptr)
     return;
 
+  if (format == IClipboard::Format::FileList) {
+    const auto paths = deskflow::fileclip::stage(data);
+    if (!paths.empty())
+      writeFileURLs(m_pboard, paths);
+    return;
+  }
+
   const auto size = formatSize(data.size());
   LOG_DEBUG("adding to clipboard, format: %d, size: %s", format, size.constData());
   if (format == IClipboard::Format::Text) {
@@ -173,14 +238,38 @@ IClipboard::Time OSXClipboard::getTime() const
 
 bool OSXClipboard::has(Format format) const
 {
+  if (m_pboard == nullptr)
+    return false;
+  if (format == IClipboard::Format::FileList) {
+    PasteboardItemID item = 0;
+    if (PasteboardGetItemIdentifier(m_pboard, 0, &item) != noErr)
+      return false;
+    PasteboardFlavorFlags flags = kPasteboardFlavorNoFlags;
+    return PasteboardGetItemFlavorFlags(m_pboard, item, CFSTR("public.file-url"), &flags) == noErr;
+  }
   const auto available = [this](Format candidate) { return findConverter(candidate) != nullptr; };
-  return m_pboard != nullptr && sourceToSend(format, available).has_value();
+  return sourceToSend(format, available).has_value();
 }
 
 std::string OSXClipboard::get(Format format) const
 {
   if (m_pboard == nullptr)
     return {};
+
+  if (format == IClipboard::Format::FileList) {
+    // m_flavors is populated by open()/findConverter(); ensure it is ready.
+    if (!m_flavors) {
+      PasteboardItemID item = 0;
+      CFArrayRef flavors = nullptr;
+      if (PasteboardGetItemIdentifier(m_pboard, 0, &item) == noErr &&
+          PasteboardCopyItemFlavors(m_pboard, item, &flavors) == noErr)
+        m_flavors.reset(flavors);
+    }
+    const auto paths = readFileURLs(m_pboard, m_flavors.get());
+    if (paths.empty())
+      return {};
+    return deskflow::fileclip::pack(paths);
+  }
 
   const auto available = [this](Format candidate) { return findConverter(candidate) != nullptr; };
   const auto source = sourceToSend(format, available);

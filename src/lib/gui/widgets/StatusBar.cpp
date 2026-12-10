@@ -19,6 +19,7 @@ StatusBar::StatusBar(QWidget *parent)
       m_btnFingerprint{new QPushButton(this)},
       m_lblSecurityIcon{new QLabel(this)},
       m_lblStatus{new QLabel(this)},
+      m_lblDiscovery{new QLabel(this)},
       m_lblClipboardSending{new QLabel(this)},
       m_lblClipboardReceiving{new QLabel(this)},
       m_lblClipboardOverLimit{new QLabel(this)},
@@ -57,8 +58,11 @@ StatusBar::StatusBar(QWidget *parent)
   connect(m_clipboardReceivingTimer, &QTimer::timeout, m_lblClipboardReceiving, &QLabel::show);
   connect(m_clipboardOverLimitTimer, &QTimer::timeout, m_lblClipboardOverLimit, &QLabel::hide);
 
+  m_lblDiscovery->setVisible(false);
+  insertPermanentWidget(5, m_lblDiscovery);
+
   m_lblStatus->setText(tr("%1 is not running").arg(kAppName));
-  insertPermanentWidget(5, m_lblStatus, 1);
+  insertPermanentWidget(6, m_lblStatus, 1);
 
   m_btnUpdate->setVisible(false);
   m_btnUpdate->setFlat(true);
@@ -66,7 +70,7 @@ StatusBar::StatusBar(QWidget *parent)
   m_btnUpdate->setIcon(QIcon::fromTheme(QStringLiteral("software-updates-release")));
   m_btnUpdate->setFixedHeight(btnHeight);
   m_btnUpdate->setIconSize(iconSize);
-  insertPermanentWidget(6, m_btnUpdate);
+  insertPermanentWidget(7, m_btnUpdate);
   connect(m_btnUpdate, &QPushButton::clicked, this, &StatusBar::requestUpdateVersion);
 
   m_retryTimer->setInterval(1000);
@@ -234,6 +238,19 @@ void StatusBar::showClipboardOverLimit(qint64 bytes, qint64 limit)
   m_lblClipboardOverLimit->setToolTip(tr("Clipboard not shared, %1 is over the %2 limit").arg(size, maximum));
   m_lblClipboardOverLimit->setVisible(true);
   m_clipboardOverLimitTimer->start(kClipboardNoticeTimeoutMs);
+}
+
+void StatusBar::showDiscoveryStatus(const QString &status)
+{
+  // An empty status clears the indicator (e.g. once connected).
+  if (status.isEmpty()) {
+    m_lblDiscovery->clear();
+    m_lblDiscovery->setVisible(false);
+    return;
+  }
+  m_lblDiscovery->setText(status);
+  m_lblDiscovery->setToolTip(status);
+  m_lblDiscovery->setVisible(true);
 }
 
 void StatusBar::updateClipboardIcons()

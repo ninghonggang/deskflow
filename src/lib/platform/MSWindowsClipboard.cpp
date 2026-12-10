@@ -9,6 +9,7 @@
 #include "platform/MSWindowsClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/FileClip.h"
 #include "platform/ClipboardImage.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
@@ -18,11 +19,63 @@
 #include "platform/MSWindowsClipboardUTF16Converter.h"
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <iterator>
+#include <string>
 
 #include <QByteArrayList>
 #include <QString>
+
+#include <shellapi.h>
+
+namespace {
+
+// Read a CF_HDROP handle into a list of local paths.
+std::vector<std::string> readDropFiles(HANDLE handle)
+{
+  std::vector<std::string> paths;
+  if (handle == nullptr)
+    return paths;
+  const auto count = DragQueryFileW(reinterpret_cast<HDROP>(handle), 0xFFFFFFFF, nullptr, 0);
+  for (UINT i = 0; i < count; ++i) {
+    const auto length = DragQueryFileW(reinterpret_cast<HDROP>(handle), i, nullptr, 0);
+    std::wstring buffer(length + 1, L'\0');
+    if (DragQueryFileW(reinterpret_cast<HDROP>(handle), i, buffer.data(), length + 1) > 0)
+      paths.push_back(QString::fromWCharArray(buffer.data(), static_cast<int>(length)).toStdString());
+  }
+  return paths;
+}
+
+// Build a CF_HDROP handle from local paths. Caller owns the GlobalAlloc.
+HANDLE makeDropFiles(const std::vector<std::string> &paths)
+{
+  if (paths.empty())
+    return nullptr;
+
+  std::wstring payload;
+  for (const auto &path : paths)
+    payload += QString::fromStdString(path).toStdWString() + L'\0';
+  payload += L'\0';
+
+  const SIZE_T bytes = sizeof(DROPFILES) + payload.size() * sizeof(wchar_t);
+  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, bytes);
+  if (handle == nullptr)
+    return nullptr;
+  auto *drop = static_cast<DROPFILES *>(GlobalLock(handle));
+  if (drop == nullptr) {
+    GlobalFree(handle);
+    return nullptr;
+  }
+  ZeroMemory(drop, bytes);
+  drop->pFiles = sizeof(DROPFILES);
+  drop->fWide = TRUE;
+  std::memcpy(reinterpret_cast<char *>(drop) + sizeof(DROPFILES), payload.data(), payload.size() * sizeof(wchar_t));
+  GlobalUnlock(handle);
+  return handle;
+}
+
+} // namespace
 
 //
 // MSWindowsClipboard
@@ -112,6 +165,14 @@ bool MSWindowsClipboard::empty()
 
 void MSWindowsClipboard::add(Format format, const std::string &data)
 {
+  if (format == IClipboard::Format::FileList) {
+    const auto paths = deskflow::fileclip::stage(data);
+    HANDLE handle = makeDropFiles(paths);
+    if (handle != nullptr)
+      m_facade->write(handle, CF_HDROP);
+    return;
+  }
+
   // exit early if there is no data to prevent spurious "failed to convert clipboard data" errors
   if (data.empty()) {
     LOG_DEBUG("not adding 0 bytes to clipboard format: %d", format);
@@ -189,11 +250,20 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  if (format == IClipboard::Format::FileList)
+    return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
 }
 
 std::string MSWindowsClipboard::get(Format format) const
 {
+  if (format == IClipboard::Format::FileList) {
+    HANDLE handle = GetClipboardData(CF_HDROP);
+    const auto paths = readDropFiles(handle);
+    if (paths.empty())
+      return {};
+    return deskflow::fileclip::pack(paths);
+  }
   const auto source = sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this));
   std::string data;
   if (source == Format::Bitmap) {

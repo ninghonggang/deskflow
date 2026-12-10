@@ -615,6 +615,22 @@ Do you want to connect to the server?
         <translation>以下 IP 地址之一：&lt;br/&gt;%1</translation>
     </message>
     <message>
+        <source>Discovering server on the local network...</source>
+        <translation>正在局域网内发现服务器...</translation>
+    </message>
+    <message>
+        <source>Multiple servers found; select the address manually</source>
+        <translation>发现多个服务器，请手动选择地址</translation>
+    </message>
+    <message>
+        <source>Server discovery unavailable; using the configured address</source>
+        <translation>自动发现不可用，使用已配置的地址</translation>
+    </message>
+    <message>
+        <source>Discovered server: %1</source>
+        <translation>已发现服务器：%1</translation>
+    </message>
+    <message>
         <source>
 A bound IP is now invalid, you may need to restart the server.</source>
         <translation type="unfinished">

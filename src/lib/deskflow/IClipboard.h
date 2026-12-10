@@ -68,6 +68,7 @@ public:
     RTF,         //!< RTF document, unchanged
     WebP,        //!< WebP image file, unchanged
     TIFF,        //!< TIFF image file, unchanged
+    FileList,    //!< File payload (deskflow::fileclip); files are staged on the peer
     TotalFormats //!< The number of clipboard formats supported
   };
 
@@ -189,8 +190,9 @@ private:
   static void writeUInt32(std::string *, uint32_t);
 
   // unchanged images go before the bitmap, so apps that take the first image type offered get the original
-  static constexpr Format kCopyOrder[] = {Format::Text, Format::HTML, Format::RTF,  Format::GIF,  Format::SVG,
-                                          Format::PNG,  Format::JPEG, Format::WebP, Format::TIFF, Format::Bitmap};
+  static constexpr Format kCopyOrder[] = {Format::Text, Format::HTML, Format::RTF,  Format::GIF,      Format::SVG,
+                                          Format::PNG,  Format::JPEG, Format::WebP, Format::TIFF,     Format::Bitmap,
+                                          Format::FileList};
   static_assert(std::size(kCopyOrder) == static_cast<size_t>(Format::TotalFormats));
 
   static constexpr Format kImageFiles[] = {Format::GIF,  Format::SVG,  Format::PNG,

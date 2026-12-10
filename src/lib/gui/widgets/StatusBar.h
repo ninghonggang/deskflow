@@ -38,6 +38,7 @@ public:
   void showClipboardReceiving(qint64 bytes, const QString &peer);
   void showClipboardReceived(const QString &peer);
   void showClipboardOverLimit(qint64 bytes, qint64 limit);
+  void showDiscoveryStatus(const QString &status);
 
 Q_SIGNALS:
   void requestShowMyFingerprints();
@@ -59,6 +60,7 @@ private:
   QPushButton *m_btnFingerprint = nullptr;
   QLabel *m_lblSecurityIcon = nullptr;
   QLabel *m_lblStatus = nullptr;
+  QLabel *m_lblDiscovery = nullptr;
   QLabel *m_lblClipboardSending = nullptr;
   QLabel *m_lblClipboardReceiving = nullptr;
   QLabel *m_lblClipboardOverLimit = nullptr;
