@@ -28,6 +28,7 @@
 #include <QString>
 
 #include <shellapi.h>
+#include <shlobj.h> // DROPFILES (CF_HDROP payload layout)
 
 namespace {
 
