@@ -34,6 +34,24 @@
 
 namespace {
 
+// Diagnostic: identify the window station / desktop this reader thread runs on.
+// The clipboard is scoped to a desktop; comparing this against a standalone
+// process in the interactive session reveals desktop/session isolation.
+static std::string currentDesktopInfo()
+{
+  auto objectName = [](HANDLE h) -> std::string {
+    if (h == nullptr)
+      return "null";
+    wchar_t name[256] = {};
+    DWORD needed = 0;
+    if (GetUserObjectInformationW(h, UOI_NAME, name, sizeof(name), &needed) && needed > 0)
+      return QString::fromWCharArray(name).toStdString();
+    return "?";
+  };
+  return "station=" + objectName(GetProcessWindowStation()) +
+         " desktop=" + objectName(GetThreadDesktop(GetCurrentThreadId()));
+}
+
 // Read a CF_HDROP handle into a list of local paths.
 std::vector<std::string> readDropFiles(HANDLE handle)
 {
@@ -91,14 +109,20 @@ static bool oleHasDropFiles()
 {
   IDataObject *dataObject = nullptr;
   const HRESULT hr = OleGetClipboard(&dataObject);
-  if (FAILED(hr) || dataObject == nullptr)
+  if (FAILED(hr) || dataObject == nullptr) {
+    LOG_DEBUG("file clip: oleHasDropFiles OleGetClipboard failed hr=0x%08x obj=%p",
+              static_cast<unsigned>(hr), static_cast<void *>(dataObject));
     return false;
+  }
   FORMATETC formatEtc = {};
   formatEtc.cfFormat = CF_HDROP;
   formatEtc.dwAspect = DVASPECT_CONTENT;
   formatEtc.lindex = -1;
   formatEtc.tymed = TYMED_HGLOBAL;
-  const bool has = SUCCEEDED(dataObject->QueryGetData(&formatEtc));
+  const HRESULT queryHr = dataObject->QueryGetData(&formatEtc);
+  const bool has = SUCCEEDED(queryHr);
+  LOG_DEBUG("file clip: oleHasDropFiles QueryGetData(CF_HDROP) hr=0x%08x has=%d",
+            static_cast<unsigned>(queryHr), has ? 1 : 0);
   dataObject->Release();
   return has;
 }
@@ -379,14 +403,26 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
-    bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    const bool rawAvailable = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    bool available = rawAvailable;
     if (!available) {
       // Explorer exposes copied files only through an OLE data object; fall
       // back to querying IDataObject for CF_HDROP.
       available = oleHasDropFiles();
     }
-    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u",
-              available ? 1 : 0, CountClipboardFormats(), GetClipboardSequenceNumber());
+    // Full diagnostic: enumerate exactly what THIS reader thread sees on the
+    // clipboard, to compare against a standalone process in the same session.
+    QByteArrayList seen;
+    UINT fmt = 0;
+    while ((fmt = EnumClipboardFormats(fmt)) != 0) {
+      wchar_t name[256];
+      const int len = GetClipboardFormatNameW(fmt, name, static_cast<int>(std::size(name)));
+      seen.append(len > 0 ? QString::fromWCharArray(name, len).toUtf8() : QByteArray::number(fmt));
+    }
+    LOG_DEBUG("file clip: CF_HDROP raw=%d ole=%d available=%d, formats=%d, seq=%u, %s, seen=[%s]",
+              rawAvailable ? 1 : 0, available && !rawAvailable ? 1 : 0, available ? 1 : 0,
+              CountClipboardFormats(), GetClipboardSequenceNumber(),
+              currentDesktopInfo().c_str(), seen.join(", ").constData());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
