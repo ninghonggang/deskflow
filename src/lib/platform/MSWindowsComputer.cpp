@@ -429,12 +429,25 @@ void *MSWindowsComputer::getEventTarget() const
 bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
 {
   if (m_clipboardSnapshot && m_snapshotSequenceNumber == GetClipboardSequenceNumber()) {
-    Clipboard::copy(dst, m_clipboardSnapshot.get());
-  } else {
-    MSWindowsClipboard src(m_window);
-    Clipboard::copy(dst, &src);
-    src.logUnreadableFormats();
+    // A background read can race Explorer's delayed rendering of CF_HDROP: it
+    // grabs the clipboard only a few milliseconds after Ctrl+C, before the
+    // source app has rendered its data, and captures an empty (0-format)
+    // snapshot. Propagating that would marshall to a 4-byte no-format payload
+    // and skip the send, so the peer never sees the copied files.
+    // Detect the empty snapshot here and re-read on this thread instead, by
+    // which time delayed rendering has completed.
+    const auto snapshotData = m_clipboardSnapshot->marshall();
+    if (snapshotData.size() > 4) {
+      Clipboard::copy(dst, m_clipboardSnapshot.get());
+      return true;
+    }
+    LOG_INFO("file clip: empty clipboard snapshot (seq=%u), re-reading synchronously",
+             m_snapshotSequenceNumber);
   }
+
+  MSWindowsClipboard src(m_window);
+  Clipboard::copy(dst, &src);
+  src.logUnreadableFormats();
   return true;
 }
 

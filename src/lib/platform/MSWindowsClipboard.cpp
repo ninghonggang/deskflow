@@ -325,8 +325,7 @@ bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
     const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
-    if (available)
-      LOG_DEBUG("file clip: CF_HDROP is available");
+    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d", available ? 1 : 0, CountClipboardFormats());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
