@@ -285,11 +285,12 @@ bool MSWindowsClipboard::open(Time time) const
 {
   LOG_DEBUG("open clipboard");
 
-  // The clipboard is a global mutex on Windows. We aren't always going to
-  // get the lock on the first try, so try a few times before giving up.
-  // Based on Chromium's ScopedClipboard::Acquire() retry loop.
-  static const int kMaxRetries = 5;
-  static const int kRetryDelayMs = 5;
+  // The clipboard is a global mutex on Windows. Explorer holds it while
+  // rendering a file copy, which can take far longer than a few milliseconds.
+  // A too-short retry window makes grab() see an empty clipboard and send a
+  // 4-byte no-format payload that wipes the peer's clipboard.
+  static const int kMaxRetries = 20;
+  static const int kRetryDelayMs = 25;
 
   for (int i = 0; i < kMaxRetries; ++i) {
     if (OpenClipboard(m_window)) {
@@ -322,8 +323,12 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
-  if (format == IClipboard::Format::FileList)
-    return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+  if (format == IClipboard::Format::FileList) {
+    const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    if (available)
+      LOG_DEBUG("file clip: CF_HDROP is available");
+    return available;
+  }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
 }
 
@@ -332,8 +337,11 @@ std::string MSWindowsClipboard::get(Format format) const
   if (format == IClipboard::Format::FileList) {
     HANDLE handle = GetClipboardData(CF_HDROP);
     const auto paths = readDropFiles(handle);
-    if (paths.empty())
+    if (paths.empty()) {
+      LOG_INFO("file clip: no paths read from CF_HDROP (handle=%p, formats=%d)", handle, CountClipboardFormats());
       return {};
+    }
+    LOG_INFO("file clip: read %zu path(s) from CF_HDROP, packing", paths.size());
     return deskflow::fileclip::pack(paths);
   }
   const auto source = sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this));

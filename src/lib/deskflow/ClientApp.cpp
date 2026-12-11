@@ -237,6 +237,10 @@ void ClientApp::handleClientConnected()
   // A failure scheduled before this success must not re-run discovery and
   // reconnect an already live client.
   cancelRestartTimer();
+  // A successful connection ends the backoff run; otherwise a client that
+  // reconnecting after a long server sleep stays stuck in the 30s/60s retry
+  // tiers and takes minutes to come back.
+  m_retryCount = 0;
   ipcSendConnectionState(deskflow::core::ConnectionState::Connected);
   // Reset server index on successful connection
   m_currentServerIndex = 0;

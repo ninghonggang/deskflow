@@ -392,6 +392,13 @@ void Client::sendClipboard(ClipboardID id)
   if (m_timeClipboard[id] == 0 || clipboard.getTime() != m_timeClipboard[id]) {
     // marshall the data
     std::string data = clipboard.marshall();
+    // A failed/empty grab marshalls to a 4-byte header with zero formats.
+    // Sending that would wipe the peer's clipboard, so skip it and let a
+    // later real copy update the peer instead.
+    if (data.size() <= 4) {
+      LOG_DEBUG("skipping empty clipboard grab (0 formats)");
+      return;
+    }
     if (data.size() >= m_maximumClipboardSize * 1024) {
       const auto size = IClipboard::formatSize(data.size());
       const auto limit = IClipboard::formatSize(m_maximumClipboardSize * 1024);
