@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include <comutil.h>
+#include <ole2.h>
 #include <string.h>
 #include <thread>
 
@@ -1409,6 +1410,20 @@ void MSWindowsComputer::startClipboardRead()
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
   m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
+    // This thread reads the clipboard independently of the main thread, which
+    // runs OleInitialize() (STA). Explorer renders CF_HDROP (file drops) through
+    // OLE delayed rendering. Without an initialized COM apartment of our own,
+    // OpenClipboard() succeeds but EnumClipboardFormats()/CountClipboardFormats()
+    // report 0 and IsClipboardFormatAvailable(CF_HDROP) is false, so a file copy
+    // is snapshotted as an empty clipboard and never reaches the peer.
+    // Initialize the same single-threaded apartment the main thread uses.
+    const HRESULT oleResult = OleInitialize(nullptr);
+    LOG_DEBUG("clipboard reader: OleInitialize hr=0x%08x", static_cast<unsigned>(oleResult));
+    struct OleApartment {
+      bool initialized;
+      ~OleApartment() { if (initialized) OleUninitialize(); }
+    } oleApartment{ SUCCEEDED(oleResult) };
+
     // Explorer writes a file copy in several steps: OpenClipboard can be
     // denied with ERROR_ACCESS_DENIED while it holds the clipboard, and a
     // successful open can still see an intermediate 0-format state while the
