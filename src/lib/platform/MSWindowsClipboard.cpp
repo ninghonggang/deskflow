@@ -42,7 +42,7 @@ static std::string currentDesktopInfo()
     if (h == nullptr)
       return "null";
     wchar_t name[256] = {};
-    int needed = 0;
+    DWORD needed = 0;
     if (GetUserObjectInformationW(h, UOI_NAME, name, sizeof(name), &needed) && needed > 0)
       return QString::fromWCharArray(name).toStdString();
     return "?";
