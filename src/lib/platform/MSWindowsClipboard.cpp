@@ -344,9 +344,18 @@ bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
     const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
-    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u, %s",
+    // Full diagnostic: enumerate exactly what THIS process sees on the
+    // clipboard, to compare against a standalone process in the same session.
+    QByteArrayList seen;
+    UINT fmt = 0;
+    while ((fmt = EnumClipboardFormats(fmt)) != 0) {
+      wchar_t name[256];
+      const int len = GetClipboardFormatNameW(fmt, name, static_cast<int>(std::size(name)));
+      seen.append(len > 0 ? QString::fromWCharArray(name, len).toUtf8() : QByteArray::number(fmt));
+    }
+    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u, %s, seen=[%s]",
               available ? 1 : 0, CountClipboardFormats(), GetClipboardSequenceNumber(),
-              currentDesktopInfo().c_str());
+              currentDesktopInfo().c_str(), seen.join(", ").constData());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
