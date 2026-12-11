@@ -30,8 +30,10 @@
 
 #include <Shlobj.h>
 #include <algorithm>
+#include <chrono>
 #include <comutil.h>
 #include <string.h>
+#include <thread>
 
 // suppress warning about GetVersionEx, which is used indirectly in this
 // compilation unit.
@@ -1406,10 +1408,44 @@ void MSWindowsComputer::startClipboardRead()
   LOG_DEBUG("reading clipboard in the background");
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
-  m_clipboardReader = std::thread([clipboard = m_readingClipboard.get(), window = m_window] {
-    MSWindowsClipboard src(nullptr);
-    Clipboard::copy(clipboard, &src);
-    src.logUnreadableFormats();
+  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
+    // Explorer writes a file copy in several steps: OpenClipboard can be
+    // denied with ERROR_ACCESS_DENIED while it holds the clipboard, and a
+    // successful open can still see an intermediate 0-format state while the
+    // sequence number keeps changing. Wait until the sequence is stable and
+    // the clipboard actually has formats before capturing, otherwise we
+    // snapshot an empty clipboard and the copy is lost.
+    constexpr int kMaxAttempts = 20;
+    constexpr int kSettleDelayMs = 50;
+    bool captured = false;
+    for (int attempt = 0; attempt < kMaxAttempts && !captured; ++attempt) {
+      const DWORD seqBefore = GetClipboardSequenceNumber();
+      if (seqBefore == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kSettleDelayMs));
+        continue;
+      }
+
+      MSWindowsClipboard src(nullptr);
+      const bool copied = Clipboard::copy(clipboard, &src);
+      src.logUnreadableFormats();
+
+      const DWORD seqAfter = GetClipboardSequenceNumber();
+      // Accept only a stable snapshot with at least one format. Retry while
+      // the source is still changing or while everything reads back empty.
+      if (copied && seqAfter == seqBefore && IClipboard::marshall(clipboard).size() > 4) {
+        // Record the sequence we actually captured so onClipboardRead()
+        // accepts this snapshot instead of re-reading it as stale.
+        m_readingSequenceNumber = seqAfter;
+        captured = true;
+      } else {
+        LOG_DEBUG("file clip: clipboard not stable/empty (attempt %d/%d, seq %u->%u), retrying",
+                  attempt + 1, kMaxAttempts, seqBefore, seqAfter);
+        std::this_thread::sleep_for(std::chrono::milliseconds(kSettleDelayMs));
+      }
+    }
+    if (!captured) {
+      LOG_INFO("file clip:background read gave up after %d attempts (no stable non-empty clipboard)", kMaxAttempts);
+    }
     PostMessage(window, kClipboardReadMessage, 0, 0);
   });
 }
