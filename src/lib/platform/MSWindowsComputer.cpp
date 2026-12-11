@@ -1409,14 +1409,19 @@ void MSWindowsComputer::startClipboardRead()
   LOG_DEBUG("reading clipboard in the background");
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
-  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
-    // This thread reads the clipboard independently of the main thread, which
-    // runs OleInitialize() (STA). Explorer renders CF_HDROP (file drops) through
-    // OLE delayed rendering. Without an initialized COM apartment of our own,
-    // OpenClipboard() succeeds but EnumClipboardFormats()/CountClipboardFormats()
-    // report 0 and IsClipboardFormatAvailable(CF_HDROP) is false, so a file copy
-    // is snapshotted as an empty clipboard and never reaches the peer.
-    // Initialize the same single-threaded apartment the main thread uses.
+  // The clipboard is scoped to a desktop. A fresh std::thread inherits the
+  // process's initial desktop, which can differ from the interactive desktop
+  // the main thread runs on (core is launched by a Session-0 daemon). Opening
+  // the clipboard from the wrong desktop yields an always-empty clipboard even
+  // though GetClipboardSequenceNumber() (system-global) looks valid. Capture
+  // the main thread's desktop here and switch the reader thread onto it.
+  HDESK mainDesktop = GetThreadDesktop(GetCurrentThreadId());
+  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window, mainDesktop] {
+    if (mainDesktop != nullptr && !SetThreadDesktop(mainDesktop)) {
+      LOG_WARN("clipboard reader: SetThreadDesktop failed, error=%lu", GetLastError());
+    }
+    // Explorer renders CF_HDROP (file drops) through OLE. Initialize the same
+    // single-threaded apartment the main thread uses so delayed rendering works.
     const HRESULT oleResult = OleInitialize(nullptr);
     LOG_DEBUG("clipboard reader: OleInitialize hr=0x%08x", static_cast<unsigned>(oleResult));
     struct OleApartment {

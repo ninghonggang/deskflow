@@ -32,6 +32,25 @@
 
 namespace {
 
+// Diagnostic: identify the window station/desktop of the calling thread.
+// The clipboard is scoped to a desktop; the background read thread must be on
+// the same WinSta0\Default desktop as the interactive user for CF_HDROP to be
+// visible. Logged once per FileList has() call during diagnosis.
+static std::string currentDesktopInfo()
+{
+  auto objectName = [](HANDLE h) -> std::string {
+    if (h == nullptr)
+      return "null";
+    wchar_t name[256] = {};
+    int needed = 0;
+    if (GetUserObjectInformationW(h, UOI_NAME, name, sizeof(name), &needed) && needed > 0)
+      return QString::fromWCharArray(name).toStdString();
+    return "?";
+  };
+  return "station=" + objectName(GetProcessWindowStation()) +
+         " desktop=" + objectName(GetThreadDesktop(GetCurrentThreadId()));
+}
+
 // Read a CF_HDROP handle into a list of local paths.
 std::vector<std::string> readDropFiles(HANDLE handle)
 {
@@ -325,7 +344,9 @@ bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
     const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
-    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d", available ? 1 : 0, CountClipboardFormats());
+    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u, %s",
+              available ? 1 : 0, CountClipboardFormats(), GetClipboardSequenceNumber(),
+              currentDesktopInfo().c_str());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
