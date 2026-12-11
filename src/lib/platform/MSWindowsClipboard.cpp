@@ -29,27 +29,10 @@
 
 #include <shellapi.h>
 #include <shlobj.h> // DROPFILES (CF_HDROP payload layout)
+#include <ole2.h>   // OleGetClipboard
+#include <oleidl.h> // IDataObject / FORMATETC / STGMEDIUM for Explorer OLE file drops
 
 namespace {
-
-// Diagnostic: identify the window station/desktop of the calling thread.
-// The clipboard is scoped to a desktop; the background read thread must be on
-// the same WinSta0\Default desktop as the interactive user for CF_HDROP to be
-// visible. Logged once per FileList has() call during diagnosis.
-static std::string currentDesktopInfo()
-{
-  auto objectName = [](HANDLE h) -> std::string {
-    if (h == nullptr)
-      return "null";
-    wchar_t name[256] = {};
-    DWORD needed = 0;
-    if (GetUserObjectInformationW(h, UOI_NAME, name, sizeof(name), &needed) && needed > 0)
-      return QString::fromWCharArray(name).toStdString();
-    return "?";
-  };
-  return "station=" + objectName(GetProcessWindowStation()) +
-         " desktop=" + objectName(GetThreadDesktop(GetCurrentThreadId()));
-}
 
 // Read a CF_HDROP handle into a list of local paths.
 std::vector<std::string> readDropFiles(HANDLE handle)
@@ -65,6 +48,59 @@ std::vector<std::string> readDropFiles(HANDLE handle)
       paths.push_back(QString::fromWCharArray(buffer.data(), static_cast<int>(length)).toStdString());
   }
   return paths;
+}
+
+// Explorer puts copied files on the clipboard as an OLE data object: the
+// raw clipboard then exposes only the "DataObject" format and CF_HDROP is
+// served through delayed rendering by IDataObject::GetData(). Reading the
+// clipboard with plain EnumClipboardFormats/GetClipboardData sees an empty
+// clipboard in that state. Go through OleGetClipboard() instead.
+static std::vector<std::string> readOleDropFiles()
+{
+  std::vector<std::string> paths;
+  IDataObject *dataObject = nullptr;
+  const HRESULT hr = OleGetClipboard(&dataObject);
+  if (FAILED(hr) || dataObject == nullptr) {
+    LOG_DEBUG("file clip: OleGetClipboard failed hr=0x%08x", static_cast<unsigned>(hr));
+    return paths;
+  }
+
+  FORMATETC formatEtc = {};
+  formatEtc.cfFormat = CF_HDROP;
+  formatEtc.ptd = nullptr;
+  formatEtc.dwAspect = DVASPECT_CONTENT;
+  formatEtc.lindex = -1;
+  formatEtc.tymed = TYMED_HGLOBAL;
+  STGMEDIUM medium = {};
+  if (SUCCEEDED(dataObject->GetData(&formatEtc, &medium))) {
+    paths = readDropFiles(static_cast<HANDLE>(medium.hGlobal));
+    if (medium.pUnkForRelease != nullptr)
+      ReleaseStgMedium(&medium);
+    else
+      GlobalFree(medium.hGlobal);
+    LOG_DEBUG("file clip: OleGetClipboard CF_HDROP gave %zu path(s)", paths.size());
+  } else {
+    LOG_DEBUG("file clip: OLE IDataObject has no CF_HDROP");
+  }
+  dataObject->Release();
+  return paths;
+}
+
+// Returns true when the OLE clipboard data object can serve CF_HDROP.
+static bool oleHasDropFiles()
+{
+  IDataObject *dataObject = nullptr;
+  const HRESULT hr = OleGetClipboard(&dataObject);
+  if (FAILED(hr) || dataObject == nullptr)
+    return false;
+  FORMATETC formatEtc = {};
+  formatEtc.cfFormat = CF_HDROP;
+  formatEtc.dwAspect = DVASPECT_CONTENT;
+  formatEtc.lindex = -1;
+  formatEtc.tymed = TYMED_HGLOBAL;
+  const bool has = SUCCEEDED(dataObject->QueryGetData(&formatEtc));
+  dataObject->Release();
+  return has;
 }
 
 // Build a CF_HDROP handle from local paths. Caller owns the GlobalAlloc.
@@ -343,19 +379,14 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
-    const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
-    // Full diagnostic: enumerate exactly what THIS process sees on the
-    // clipboard, to compare against a standalone process in the same session.
-    QByteArrayList seen;
-    UINT fmt = 0;
-    while ((fmt = EnumClipboardFormats(fmt)) != 0) {
-      wchar_t name[256];
-      const int len = GetClipboardFormatNameW(fmt, name, static_cast<int>(std::size(name)));
-      seen.append(len > 0 ? QString::fromWCharArray(name, len).toUtf8() : QByteArray::number(fmt));
+    bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    if (!available) {
+      // Explorer exposes copied files only through an OLE data object; fall
+      // back to querying IDataObject for CF_HDROP.
+      available = oleHasDropFiles();
     }
-    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u, %s, seen=[%s]",
-              available ? 1 : 0, CountClipboardFormats(), GetClipboardSequenceNumber(),
-              currentDesktopInfo().c_str(), seen.join(", ").constData());
+    LOG_DEBUG("file clip: CF_HDROP available=%d, formats=%d, seq=%u",
+              available ? 1 : 0, CountClipboardFormats(), GetClipboardSequenceNumber());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
@@ -365,12 +396,17 @@ std::string MSWindowsClipboard::get(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
     HANDLE handle = GetClipboardData(CF_HDROP);
-    const auto paths = readDropFiles(handle);
+    auto paths = readDropFiles(handle);
     if (paths.empty()) {
-      LOG_INFO("file clip: no paths read from CF_HDROP (handle=%p, formats=%d)", handle, CountClipboardFormats());
+      // Explorer's OLE clipboard: CF_HDROP comes from IDataObject.
+      paths = readOleDropFiles();
+    }
+    if (paths.empty()) {
+      LOG_INFO("file clip: no paths read from CF_HDROP or OLE (handle=%p, formats=%d)",
+               handle, CountClipboardFormats());
       return {};
     }
-    LOG_INFO("file clip: read %zu path(s) from CF_HDROP, packing", paths.size());
+    LOG_INFO("file clip: read %zu path(s), packing", paths.size());
     return deskflow::fileclip::pack(paths);
   }
   const auto source = sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this));
