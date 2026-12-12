@@ -127,6 +127,27 @@ static bool oleHasDropFiles()
   return has;
 }
 
+// IClipboard::copy() opens the source clipboard before it calls has()/get().
+// OleGetClipboard() (and the IDataObject it returns) internally opens the
+// clipboard again; doing so while this thread already holds it open fails
+// with CLIPBRD_E_CANT_OPEN (0x800401d0). Release the clipboard around OLE
+// access, then re-acquire it so the surrounding copy() logic stays valid.
+static void releaseClipboardForOle()
+{
+  CloseClipboard();
+}
+
+static bool reacquireClipboardAfterOle(HWND window)
+{
+  for (int i = 0; i < 20; ++i) {
+    if (OpenClipboard(window))
+      return true;
+    Sleep(25);
+  }
+  LOG_WARN("file clip: failed to re-open clipboard after OLE access: %d", GetLastError());
+  return false;
+}
+
 // Build a CF_HDROP handle from local paths. Caller owns the GlobalAlloc.
 HANDLE makeDropFiles(const std::vector<std::string> &paths)
 {
@@ -403,13 +424,6 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 bool MSWindowsClipboard::has(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
-    const bool rawAvailable = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
-    bool available = rawAvailable;
-    if (!available) {
-      // Explorer exposes copied files only through an OLE data object; fall
-      // back to querying IDataObject for CF_HDROP.
-      available = oleHasDropFiles();
-    }
     // Full diagnostic: enumerate exactly what THIS reader thread sees on the
     // clipboard, to compare against a standalone process in the same session.
     QByteArrayList seen;
@@ -419,10 +433,25 @@ bool MSWindowsClipboard::has(Format format) const
       const int len = GetClipboardFormatNameW(fmt, name, static_cast<int>(std::size(name)));
       seen.append(len > 0 ? QString::fromWCharArray(name, len).toUtf8() : QByteArray::number(fmt));
     }
+
+    // Capture all diagnostics while copy() still holds the clipboard open.
+    // A failed OleGetClipboard() may close it as a side effect, which would
+    // make CountClipboardFormats()/sequence reads misleading afterwards.
+    const int formatCount = CountClipboardFormats();
+    const UINT sequence = GetClipboardSequenceNumber();
+    const bool rawAvailable = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    bool available = rawAvailable;
+    if (!available) {
+      // Explorer exposes copied files only through an OLE data object. The
+      // clipboard is currently held open by copy(); OleGetClipboard() cannot
+      // re-open it on the same thread, so release it around the OLE query.
+      releaseClipboardForOle();
+      available = oleHasDropFiles();
+      reacquireClipboardAfterOle(m_window);
+    }
     LOG_DEBUG("file clip: CF_HDROP raw=%d ole=%d available=%d, formats=%d, seq=%u, %s, seen=[%s]",
               rawAvailable ? 1 : 0, available && !rawAvailable ? 1 : 0, available ? 1 : 0,
-              CountClipboardFormats(), GetClipboardSequenceNumber(),
-              currentDesktopInfo().c_str(), seen.join(", ").constData());
+              formatCount, sequence, currentDesktopInfo().c_str(), seen.join(", ").constData());
     return available;
   }
   return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
@@ -434,8 +463,11 @@ std::string MSWindowsClipboard::get(Format format) const
     HANDLE handle = GetClipboardData(CF_HDROP);
     auto paths = readDropFiles(handle);
     if (paths.empty()) {
-      // Explorer's OLE clipboard: CF_HDROP comes from IDataObject.
+      // Explorer's OLE clipboard: CF_HDROP comes from IDataObject. Release
+      // the clipboard held open by copy() so OleGetClipboard() can open it.
+      releaseClipboardForOle();
       paths = readOleDropFiles();
+      reacquireClipboardAfterOle(m_window);
     }
     if (paths.empty()) {
       LOG_INFO("file clip: no paths read from CF_HDROP or OLE (handle=%p, formats=%d)",
