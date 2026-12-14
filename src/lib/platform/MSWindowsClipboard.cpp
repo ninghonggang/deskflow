@@ -10,6 +10,7 @@
 
 #include "base/Log.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/ipc/CoreIpc.h"
 #include "platform/ClipboardImage.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
@@ -341,6 +342,7 @@ std::string MSWindowsClipboard::get(Format format) const
       return {};
     }
     LOG_INFO("file clip: read %zu path(s) from CF_HDROP, packing", paths.size());
+    ipcSendToClient(QStringLiteral("clipboardPreparing"));
     return deskflow::fileclip::pack(paths);
   }
   const auto source = sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this));

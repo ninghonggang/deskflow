@@ -258,6 +258,33 @@ void MainWindow::connectSlots()
   );
   connect(&m_coreProcess, &CoreProcess::securityLevelChanged, m_statusBar, &StatusBar::setSecurityLevel);
   connect(&m_coreProcess, &CoreProcess::clipboardSending, m_statusBar, &StatusBar::showClipboardSending);
+  const auto formatClipboardBytes = [](qint64 bytes) {
+    return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / 1024.0 / 1024.0, 0, 'f', 1);
+  };
+  connect(&m_coreProcess, &CoreProcess::clipboardPreparing, this, [this](const QString &peer) {
+    if (m_trayIcon == nullptr) {
+      return;
+    }
+    const auto message =
+        peer.isEmpty() ? tr("Preparing files to share...") : tr("Preparing files for %1...").arg(peer);
+    m_trayIcon->showMessage(tr("File clipboard"), message, QSystemTrayIcon::Information, 5000);
+  });
+  connect(
+      &m_coreProcess, &CoreProcess::clipboardProgress, this,
+      [this, formatClipboardBytes](const QString &direction, qint64 sent, qint64 total, const QString &peer) {
+        if (m_trayIcon == nullptr || total <= 0) {
+          return;
+        }
+        const auto sending = direction == QStringLiteral("sending");
+        const auto percent = static_cast<int>(sent * 100 / total);
+        const auto title = sending ? tr("Sending files") : tr("Receiving files");
+        auto message = tr("%1 / %2 (%3%)").arg(formatClipboardBytes(sent), formatClipboardBytes(total)).arg(percent);
+        if (!peer.isEmpty()) {
+          message += QStringLiteral("\n") + (sending ? tr("To") : tr("From")) + QStringLiteral(" ") + peer;
+        }
+        m_trayIcon->showMessage(title, message, QSystemTrayIcon::Information, 3000);
+      }
+  );
   connect(&m_coreProcess, &CoreProcess::clipboardSent, m_statusBar, &StatusBar::showClipboardSent);
   connect(&m_coreProcess, &CoreProcess::clipboardReceiving, m_statusBar, &StatusBar::showClipboardReceiving);
   connect(&m_coreProcess, &CoreProcess::clipboardReceived, m_statusBar, &StatusBar::showClipboardReceived);

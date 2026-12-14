@@ -96,6 +96,8 @@ Q_SIGNALS:
   void peerFingerprint(const QString &fingerprint);
   void missingKeyboardLayouts(const QString &layouts);
   void clipboardSending(qint64 bytes, const QString &peer);
+  void clipboardPreparing(const QString &peer);
+  void clipboardProgress(const QString &direction, qint64 sent, qint64 total, const QString &peer);
   void clipboardSent(const QString &peer);
   void clipboardReceiving(qint64 bytes, const QString &peer);
   void clipboardReceived(const QString &peer);

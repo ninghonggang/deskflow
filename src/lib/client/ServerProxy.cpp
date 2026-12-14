@@ -542,6 +542,12 @@ void ServerProxy::setClipboard()
   if (r == TransferState::Started) {
     size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
     ipcSendToClient(QStringLiteral("clipboardReceiving"), QString::number(size));
+  } else if (r == TransferState::InProgress) {
+    ipcSendClipboardProgress(
+        QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
+        static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)),
+        QString::fromStdString(m_client->getName())
+    );
   } else if (r == TransferState::Finished) {
     // forward
     Clipboard clipboard;

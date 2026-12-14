@@ -60,6 +60,12 @@ bool ClientProxy1_6::recvClipboard()
     ipcSendToClient(
         QStringLiteral("clipboardReceiving"), QStringLiteral("%1,%2").arg(size).arg(QString::fromStdString(getName()))
     );
+  } else if (r == TransferState::InProgress) {
+    ipcSendClipboardProgress(
+        QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
+        static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)),
+        QString::fromStdString(getName())
+    );
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d from \"%s\", sequence: %u", id, getName().c_str(), seq);
     // save clipboard

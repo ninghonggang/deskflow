@@ -672,6 +672,19 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
     } else {
       qWarning("core ipc got invalid clipboard sending args: %s", args.toUtf8().constData());
     }
+  } else if (command == "clipboardPreparing") {
+    Q_EMIT clipboardPreparing(args);
+  } else if (command == "clipboardProgress") {
+    const auto direction = args.section(',', 0, 0);
+    bool sentOk = false;
+    bool totalOk = false;
+    const auto sent = args.section(',', 1, 1).toLongLong(&sentOk);
+    const auto total = args.section(',', 2, 2).toLongLong(&totalOk);
+    if (sentOk && totalOk) {
+      Q_EMIT clipboardProgress(direction, sent, total, args.section(',', 3));
+    } else {
+      qWarning("core ipc got invalid clipboard progress args: %s", args.toUtf8().constData());
+    }
   } else if (command == "clipboardSent") {
     Q_EMIT clipboardSent(args);
   } else if (command == "clipboardReceiving") {

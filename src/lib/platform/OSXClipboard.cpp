@@ -10,6 +10,7 @@
 #include "arch/ArchException.h"
 #include "base/Log.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/ipc/CoreIpc.h"
 #include "platform/OSXClipboardBMPConverter.h"
 #include "platform/OSXClipboardHTMLConverter.h"
 #include "platform/OSXClipboardImageConverter.h"
@@ -296,6 +297,7 @@ std::string OSXClipboard::get(Format format) const
     const auto paths = readFileURLs(m_pboard);
     if (paths.empty())
       return {};
+    ipcSendToClient(QStringLiteral("clipboardPreparing"));
     return deskflow::fileclip::pack(paths);
   }
 

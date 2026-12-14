@@ -85,6 +85,9 @@ void ClipboardSender::sendNextChunk()
     );
     ClipboardChunk::send(m_stream, *chunk);
     m_sent += size;
+    ipcSendClipboardProgress(
+        QStringLiteral("sending"), static_cast<qint64>(m_sent), static_cast<qint64>(m_current.data.size()), m_peerName
+    );
   } else {
     const std::unique_ptr<ClipboardChunk> end(ClipboardChunk::end(m_currentId, m_current.sequence));
     ClipboardChunk::send(m_stream, *end);
