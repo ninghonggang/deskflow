@@ -203,13 +203,18 @@ void CoreProcess::checkExistingProcess(const std::function<void()> &onNotFound)
     m_retryTimer.start(kRetryDelay);
   });
   connect(client, &ipc::CoreIpcClient::connectionFailed, this, [this, client, onNotFound] {
-    qCritical("could not contact existing core");
-    client->deleteLater();
+    // Not finding a core is the normal case when the gui probes before
+    // starting one, so this must not be reported as an error. qCritical
+    // pops up a modal error dialog in a gui application.
+    qInfo("no existing core found");
 
     // no core is running, so start one
     if (onNotFound) {
       onNotFound();
+    } else {
+      qWarning("could not contact existing core");
     }
+    client->deleteLater();
   });
   client->connectToServer();
 }
