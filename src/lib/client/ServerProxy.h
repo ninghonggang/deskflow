@@ -117,6 +117,13 @@ private:
 
   uint32_t m_seqNum = 0;
 
+  // Clipboard grabs are local events on this computer, so they get their own
+  // counter instead of the enter sequence number. The enter number only
+  // changes when the mouse moves to another screen, which would leave a
+  // client that is not the active screen reporting a stale number and having
+  // its clipboard updates dropped as mis-sequenced by the server.
+  uint32_t m_clipboardSeqNum = 0;
+
   bool m_compressMouse = false;
   bool m_compressMouseRelative = false;
   int32_t m_xMouse = 0;
