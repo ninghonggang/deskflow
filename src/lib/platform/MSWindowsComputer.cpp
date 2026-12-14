@@ -1409,6 +1409,13 @@ void MSWindowsComputer::startClipboardRead()
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
   m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
+    // Reading CF_HDROP makes the source app render its data through an OLE
+    // delayed-rendering callback. That callback is delivered as a COM message
+    // to the thread that owns the clipboard, so this thread must be
+    // initialized for COM or the call faults inside windows.storage.dll.
+    const HRESULT oleResult = OleInitialize(0);
+    const bool oleInitialized = SUCCEEDED(oleResult);
+
     // Explorer writes a file copy in several steps: OpenClipboard can be
     // denied with ERROR_ACCESS_DENIED while it holds the clipboard, and a
     // successful open can still see an intermediate 0-format state while the
@@ -1445,6 +1452,9 @@ void MSWindowsComputer::startClipboardRead()
     }
     if (!captured) {
       LOG_INFO("file clip:background read gave up after %d attempts (no stable non-empty clipboard)", kMaxAttempts);
+    }
+    if (oleInitialized) {
+      OleUninitialize();
     }
     PostMessage(window, kClipboardReadMessage, 0, 0);
   });
