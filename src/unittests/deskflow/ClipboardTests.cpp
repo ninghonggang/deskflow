@@ -249,6 +249,58 @@ void ClipboardTests::marshalGifAndSvg()
   copy.close();
 }
 
+void ClipboardTests::unmarshall_emptyFileList_keepsExistingClipboard()
+{
+  // A peer that could not read the files it offered sends a file list with a
+  // zero-length payload. Unmarshalling that must not wipe the local
+  // clipboard, otherwise a failed file transfer erases what the user copied.
+  Clipboard clipboard;
+  QVERIFY(clipboard.open(0));
+  QVERIFY(clipboard.empty());
+  clipboard.add(IClipboard::Format::Text, kTestString1);
+  clipboard.close();
+
+  // build a payload with one file list format and no payload bytes
+  std::string payload;
+  const auto writeUInt32 = [](std::string &out, uint32_t value) {
+    out.push_back(static_cast<char>((value >> 24) & 0xff));
+    out.push_back(static_cast<char>((value >> 16) & 0xff));
+    out.push_back(static_cast<char>((value >> 8) & 0xff));
+    out.push_back(static_cast<char>(value & 0xff));
+  };
+  writeUInt32(payload, 1);
+  writeUInt32(payload, static_cast<uint32_t>(IClipboard::Format::FileList));
+  writeUInt32(payload, 0);
+
+  clipboard.unmarshall(payload, 0);
+
+  QVERIFY(clipboard.open(0));
+  QVERIFY(clipboard.has(IClipboard::Format::Text));
+  QCOMPARE(clipboard.get(IClipboard::Format::Text), kTestString1);
+  QVERIFY(!clipboard.has(IClipboard::Format::FileList));
+}
+
+void ClipboardTests::copy_emptyFileList_isNotCopied()
+{
+  // The source reports that it has a file list but cannot produce a payload
+  // for it. The empty format must not be copied to the destination.
+  Clipboard source;
+  QVERIFY(source.open(0));
+  QVERIFY(source.empty());
+  source.add(IClipboard::Format::FileList, "");
+  source.close();
+
+  Clipboard destination;
+  QVERIFY(destination.open(0));
+  QVERIFY(destination.empty());
+  destination.close();
+
+  QVERIFY(IClipboard::copy(&destination, &source));
+
+  QVERIFY(destination.open(0));
+  QVERIFY(!destination.has(IClipboard::Format::FileList));
+}
+
 void ClipboardTests::sourceToSend_pngAndJpeg_sendsOnlyPng()
 {
   const auto available = [](IClipboard::Format format) {

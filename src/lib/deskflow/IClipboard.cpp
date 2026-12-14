@@ -26,52 +26,78 @@ void IClipboard::unmarshall(IClipboard *clipboard, const std::string_view &data,
   const char *index = data.data();
   const char *const end = index + data.size();
 
-  if (clipboard->open(time)) {
-    // clear existing data
-    clipboard->empty();
+  if (!clipboard->open(time)) {
+    return;
+  }
 
-    if (end - index < 4) {
-      LOG_ERR("clipboard unmarshall: truncated header");
-      clipboard->close();
-      return;
+  // Parse into a temporary list first. A payload that carries nothing usable
+  // must not wipe the local clipboard, otherwise a failed file transfer on the
+  // peer erases whatever the user had copied here.
+  std::vector<std::pair<Format, std::string>> formats;
+  bool truncated = false;
+
+  if (end - index < 4) {
+    LOG_ERR("clipboard unmarshall: truncated header");
+    clipboard->close();
+    return;
+  }
+  // read the number of formats
+  const uint32_t numFormats = readUInt32(index);
+  index += 4;
+
+  // read each format
+  for (uint32_t i = 0; i < numFormats; ++i) {
+    // need 8 bytes for format id + payload size
+    if (end - index < 8) {
+      LOG_ERR("clipboard unmarshall: truncated format header at %u/%u", i, numFormats);
+      truncated = true;
+      break;
     }
-    // read the number of formats
-    const uint32_t numFormats = readUInt32(index);
+    // get the format id
+    auto format = static_cast<IClipboard::Format>(readUInt32(index));
     index += 4;
 
-    // read each format
-    for (uint32_t i = 0; i < numFormats; ++i) {
-      // need 8 bytes for format id + payload size
-      if (end - index < 8) {
-        LOG_ERR("clipboard unmarshall: truncated format header at %u/%u", i, numFormats);
-        break;
-      }
-      // get the format id
-      auto format = static_cast<IClipboard::Format>(readUInt32(index));
-      index += 4;
+    // get the size of the format data
+    uint32_t size = readUInt32(index);
+    index += 4;
 
-      // get the size of the format data
-      uint32_t size = readUInt32(index);
-      index += 4;
-
-      // peer-supplied size must not exceed remaining buffer
-      if (size > static_cast<uint32_t>(end - index)) {
-        LOG_ERR("clipboard unmarshall: payload size %u exceeds remaining %zd", size, end - index);
-        break;
-      }
-
-      // save the data if it's a known format.  if either the client
-      // or server supports more clipboard formats than the other
-      // then one of them will get a format >= TotalFormats here.
-      if (format < IClipboard::Format::TotalFormats) {
-        clipboard->add(format, std::string(index, size));
-      }
-      index += size;
+    // peer-supplied size must not exceed remaining buffer
+    if (size > static_cast<uint32_t>(end - index)) {
+      LOG_ERR("clipboard unmarshall: payload size %u exceeds remaining %zd", size, end - index);
+      truncated = true;
+      break;
     }
 
-    // done
-    clipboard->close();
+    // save the data if it's a known format.  if either the client
+    // or server supports more clipboard formats than the other
+    // then one of them will get a format >= TotalFormats here.
+    if (format < IClipboard::Format::TotalFormats) {
+      // An empty file payload means the sender could not read the files it
+      // offered. Drop it instead of replacing the clipboard with nothing.
+      if (format == IClipboard::Format::FileList && size == 0) {
+        LOG_WARN("clipboard unmarshall: ignoring empty file list");
+      } else {
+        formats.emplace_back(format, std::string(index, size));
+      }
+    }
+    index += size;
   }
+
+  // the peer offered formats but none of them are usable, so keep what we have
+  if (numFormats > 0 && formats.empty() && !truncated) {
+    clipboard->close();
+    return;
+  }
+
+  // clear existing data
+  clipboard->empty();
+
+  for (const auto &[format, payload] : formats) {
+    clipboard->add(format, payload);
+  }
+
+  // done
+  clipboard->close();
 }
 
 std::string IClipboard::marshall(const IClipboard *clipboard)
@@ -139,9 +165,19 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
     if (dst->open(time)) {
       if (dst->empty()) {
         for (const auto format : kCopyOrder) {
-          if (src->has(format)) {
-            dst->add(format, src->get(format));
+          if (!src->has(format)) {
+            continue;
           }
+          const auto data = src->get(format);
+          // An empty file payload means the source could not read the files it
+          // offered (deleted, moved or unreadable). There is no such thing as
+          // an empty file list, so drop the format instead of sending a
+          // zero-length payload that would wipe the peer's clipboard.
+          if (format == Format::FileList && data.empty()) {
+            LOG_WARN("clipboard: dropping empty file list");
+            continue;
+          }
+          dst->add(format, data);
         }
         success = true;
       }

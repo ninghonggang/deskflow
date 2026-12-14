@@ -24,6 +24,8 @@ private Q_SLOTS:
   void unMarshalLongerText();
   void unMarshalTextAndHtml();
   void marshalGifAndSvg();
+  void unmarshall_emptyFileList_keepsExistingClipboard();
+  void copy_emptyFileList_isNotCopied();
   void sourceToSend_pngAndJpeg_sendsOnlyPng();
   void sourceToSend_bitmapOnly_sendsBitmapAsPng();
   void sourceToSend_bitmapBesideJpeg_sendsOnlyJpeg();
