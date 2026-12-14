@@ -124,24 +124,15 @@ static std::vector<std::string> readOleDropFiles()
     return paths;
   }
 
-  // Diagnostic only: enumerate what the object claims to advertise. NEVER
-  // gate reads on this. Explorer's delayed-rendered data object routinely
-  // returns an empty enumeration AND DV_E_CLIPFORMAT to QueryGetData, while
-  // a direct GetData(CF_HDROP) still hands back the DROPFILES. Gating on the
-  // enumeration is exactly why files never got read.
+  // Do NOT call EnumFormatEtc or QueryGetData here, even for diagnostics.
+  // Explorer's delayed-rendered file DataObject keeps no static format list:
+  // enumeration returns empty and QueryGetData returns DV_E_CLIPFORMAT, yet a
+  // direct GetData(CF_HDROP) succeeds. Worse, calling EnumFormatEtc first can
+  // leave the object in a state where GetData then fails with DV_E_FORMATETC.
+  // Verified side-by-side in the same desktop/session: with EnumFormatEtc the
+  // in-app GetData failed 0x80040064; a clean process calling only
+  // OleGetClipboard + GetData read the exact same file successfully.
   const UINT cfShellIdList = registerShellFormat(CFSTR_SHELLIDLIST);
-  IEnumFORMATETC *enumerator = nullptr;
-  if (SUCCEEDED(dataObject->EnumFormatEtc(DATADIR_GET, &enumerator)) && enumerator != nullptr) {
-    QByteArrayList advertised;
-    FORMATETC fe = {};
-    while (enumerator->Next(1, &fe, nullptr) == S_OK) {
-      advertised.append(QByteArray::number(static_cast<int>(fe.cfFormat)));
-      if (fe.ptd != nullptr)
-        CoTaskMemFree(fe.ptd);
-    }
-    enumerator->Release();
-    LOG_DEBUG("file clip: OLE DataObject formats=[%s]", advertised.join(", ").constData());
-  }
 
   // 1) CF_HDROP -> DROPFILES -- attempt UNCONDITIONALLY (no format gate).
   {
