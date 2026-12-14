@@ -215,7 +215,7 @@ void Client::getCursorPos(int32_t &x, int32_t &y) const
   m_computer->getCursorPos(x, y);
 }
 
-void Client::enter(int32_t xAbs, int32_t yAbs, uint32_t, KeyModifierMask mask, bool)
+void Client::enter(int32_t xAbs, int32_t yAbs, uint32_t seqNum, KeyModifierMask mask, bool)
 {
   m_active = true;
   if (m_relativeMouseMoves && m_hasRelativeRestorePosition) {
@@ -223,6 +223,12 @@ void Client::enter(int32_t xAbs, int32_t yAbs, uint32_t, KeyModifierMask mask, b
     yAbs = m_relativeRestoreY;
     LOG_VERBOSE("using relative restore position: %d,%d", xAbs, yAbs);
   }
+  // keep the local sequence number in step with the server's. The clipboard
+  // grab event carries this number, and the server rejects a grab whose
+  // number is older than the one it already has. Without this the client
+  // keeps reporting sequence number 0 and the server drops its clipboard
+  // updates as mis-sequenced.
+  m_computer->setSequenceNumber(seqNum);
   m_computer->mouseMove(xAbs, yAbs);
   m_computer->enter(mask);
 }
