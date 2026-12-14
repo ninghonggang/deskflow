@@ -10,6 +10,7 @@
 #include "SecureSocket.h"
 #include "arch/Arch.h"
 #include "arch/ArchException.h"
+#include "base/Log.h"
 #include "common/Settings.h"
 #include "net/SocketMultiplexer.h"
 
@@ -53,9 +54,13 @@ std::unique_ptr<IDataSocket> SecureListenSocket::accept()
     }
     return nullptr;
   } catch (std::exception &ex) {
+    // A single failed accept must not take the whole server down. The peer can
+    // disconnect while its handshake is still in flight, which makes the
+    // socket options fail; that only rejects this one connection.
+    LOG_ERR("failed to accept secure socket: %s", ex.what());
     if (secureSocket) {
       setListeningJob();
     }
-    throw ex;
+    return nullptr;
   }
 }

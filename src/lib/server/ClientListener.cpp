@@ -125,7 +125,15 @@ void ClientListener::removeUnknownClient(ClientProxyUnknown *unknownClient)
 void ClientListener::handleClientConnecting()
 {
   // accept client connection
-  auto socket = m_listen->accept();
+  std::unique_ptr<IDataSocket> socket;
+  try {
+    socket = m_listen->accept();
+  } catch (const std::exception &ex) {
+    // A failed accept rejects this one connection only; the server must keep
+    // running so other clients can still connect.
+    LOG_ERR("failed to accept client connection: %s", ex.what());
+    return;
+  }
 
   if (!socket)
     return;
