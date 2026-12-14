@@ -32,7 +32,6 @@
 #include <algorithm>
 #include <chrono>
 #include <comutil.h>
-#include <ole2.h>
 #include <string.h>
 #include <thread>
 
@@ -1409,35 +1408,7 @@ void MSWindowsComputer::startClipboardRead()
   LOG_DEBUG("reading clipboard in the background");
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
-  // The clipboard is scoped to a desktop. A fresh std::thread inherits the
-  // process's initial desktop, which can be the Service desktop even though
-  // its name is also "Default" (core is launched by a Session-0 daemon).
-  // GetThreadDesktop() on the calling thread is NOT reliable: the clipboard
-  // callback may itself run on the wrong desktop, yielding a "Default" handle
-  // whose clipboard is always empty (formats=0) while the real interactive
-  // desktop has CF_HDROP. OpenInputDesktop() returns the desktop actually
-  // receiving user input -- the one Explorer copied files on. Verified:
-  // probe on interactive desktop saw CountClipboardFormats=16/CF_HDROP=true,
-  // while the reader thread saw 0/false with an identically-named "Default".
-  HDESK inputDesktop = OpenInputDesktop(0, FALSE, 0x0001 /* READ_OBJECTS */);
-  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window, inputDesktop] {
-    if (inputDesktop != nullptr) {
-      if (!SetThreadDesktop(inputDesktop)) {
-        LOG_WARN("clipboard reader: SetThreadDesktop(inputDesktop) failed, error=%lu", GetLastError());
-      }
-      CloseDesktop(inputDesktop);
-    } else {
-      LOG_WARN("clipboard reader: OpenInputDesktop failed, error=%lu", GetLastError());
-    }
-    // Explorer renders CF_HDROP (file drops) through OLE. Initialize the same
-    // single-threaded apartment the main thread uses so delayed rendering works.
-    const HRESULT oleResult = OleInitialize(nullptr);
-    LOG_DEBUG("clipboard reader: OleInitialize hr=0x%08x", static_cast<unsigned>(oleResult));
-    struct OleApartment {
-      bool initialized;
-      ~OleApartment() { if (initialized) OleUninitialize(); }
-    } oleApartment{ SUCCEEDED(oleResult) };
-
+  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
     // Explorer writes a file copy in several steps: OpenClipboard can be
     // denied with ERROR_ACCESS_DENIED while it holds the clipboard, and a
     // successful open can still see an intermediate 0-format state while the
