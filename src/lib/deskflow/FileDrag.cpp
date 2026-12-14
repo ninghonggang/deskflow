@@ -365,7 +365,10 @@ Manifest buildManifest(const std::vector<std::string> &paths, std::vector<fs::pa
     const std::string top = uniqueName(name, usedNames);
 
     if (fs::is_regular_file(status)) {
-      const auto size = fs::file_size(p, ec);
+      // Use the native wide path here. p is UTF-8; MSVC treats narrow
+      // std::filesystem paths as the system ANSI code page, which fails for
+      // non-ASCII names and can trigger a ucrtbase invalid-parameter abort.
+      const auto size = fs::file_size(source, ec);
       if (!ec)
         add(top, source, EntryType::File, size, status);
       continue;
