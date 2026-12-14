@@ -511,7 +511,7 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
     // A core may already be running, started by a service manager or another
     // process. Adopt it instead of starting a second one, so the GUI shows
     // the real state and receives its events.
-    checkExistingProcess([this, &args] { startForegroundProcess(args); });
+    checkExistingProcess([this, args] { startForegroundProcess(args); });
   } else if (processMode == ProcessMode::Service) {
     startProcessFromDaemon();
   }
