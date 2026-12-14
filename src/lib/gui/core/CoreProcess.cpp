@@ -143,14 +143,53 @@ void CoreProcess::daemonIpcClientConnected()
   m_daemonIpcClient->requestLogPath();
 }
 
-void CoreProcess::checkExistingProcess()
+void CoreProcess::connectToCoreIpc()
+{
+  if (m_coreIpcClient) {
+    m_coreIpcClient->disconnectFromServer();
+    m_coreIpcClient->deleteLater();
+    m_coreIpcClient = nullptr;
+  }
+
+  m_coreIpcClient = new ipc::CoreIpcClient(this);
+
+  // queued so a modal dialog opened by a handler can't block readyRead and strand later messages
+  connect(
+      m_coreIpcClient, &ipc::CoreIpcClient::commandReceived, this, &CoreProcess::onCoreIpcMessageReceived,
+      Qt::QueuedConnection
+  );
+  connect(m_coreIpcClient, &ipc::CoreIpcClient::connected, this, [] {
+    qDebug("connected to core ipc server");
+  });
+  connect(m_coreIpcClient, &ipc::CoreIpcClient::connectionFailed, this, [] {
+    qWarning("failed to establish core ipc connection");
+  });
+  connect(m_coreIpcClient, &ipc::CoreIpcClient::serverShutdown, this, [this, client = m_coreIpcClient] {
+    qDebug("core ipc server shut down cleanly");
+    client->deleteLater();
+    if (m_coreIpcClient == client)
+      m_coreIpcClient = nullptr;
+  });
+
+  m_coreIpcClient->connectToServer();
+}
+
+void CoreProcess::checkExistingProcess(const std::function<void()> &onNotFound)
 {
   qInfo("checking existing core");
 
   auto *client = new ipc::CoreIpcClient(this);
-  connect(client, &ipc::CoreIpcClient::connected, this, [client] {
+  connect(client, &ipc::CoreIpcClient::connected, this, [this, client] {
     qInfo("existing core has matching version, leaving it running");
     client->deleteLater();
+
+    // Adopt the running core instead of starting a second one. The GUI then
+    // shows its real state and receives its events, such as the clipboard
+    // progress notifications.
+    if (m_processState != ProcessState::Started) {
+      setProcessState(ProcessState::Started);
+    }
+    connectToCoreIpc();
   });
   connect(client, &ipc::CoreIpcClient::versionMismatch, this, [client] {
     qInfo("existing core has mismatched version, asking it to stop");
@@ -163,9 +202,14 @@ void CoreProcess::checkExistingProcess()
     m_retryTimer.setSingleShot(true);
     m_retryTimer.start(kRetryDelay);
   });
-  connect(client, &ipc::CoreIpcClient::connectionFailed, this, [client] {
+  connect(client, &ipc::CoreIpcClient::connectionFailed, this, [this, client, onNotFound] {
     qCritical("could not contact existing core");
     client->deleteLater();
+
+    // no core is running, so start one
+    if (onNotFound) {
+      onNotFound();
+    }
   });
   client->connectToServer();
 }
@@ -457,40 +501,17 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
             return;
           }
 
-          if (m_coreIpcClient) {
-            m_coreIpcClient->disconnectFromServer();
-            m_coreIpcClient->deleteLater();
-            m_coreIpcClient = nullptr;
-          }
-
-          m_coreIpcClient = new ipc::CoreIpcClient(this);
-
-          // queued so a modal dialog opened by a handler can't block readyRead and strand later messages
-          connect(
-              m_coreIpcClient, &ipc::CoreIpcClient::commandReceived, this, &CoreProcess::onCoreIpcMessageReceived,
-              Qt::QueuedConnection
-          );
-          connect(m_coreIpcClient, &ipc::CoreIpcClient::connected, this, [] {
-            qDebug("connected to core ipc server");
-          });
-          connect(m_coreIpcClient, &ipc::CoreIpcClient::connectionFailed, this, [] {
-            qWarning("failed to establish core ipc connection");
-          });
-          connect(m_coreIpcClient, &ipc::CoreIpcClient::serverShutdown, this, [this, client = m_coreIpcClient] {
-            qDebug("core ipc server shut down cleanly");
-            client->deleteLater();
-            if (m_coreIpcClient == client)
-              m_coreIpcClient = nullptr;
-          });
-
-          m_coreIpcClient->connectToServer();
+          connectToCoreIpc();
         });
       },
       static_cast<Qt::ConnectionType>(Qt::SingleShotConnection | Qt::QueuedConnection)
   );
 
   if (processMode == ProcessMode::Desktop) {
-    startForegroundProcess(args);
+    // A core may already be running, started by a service manager or another
+    // process. Adopt it instead of starting a second one, so the GUI shows
+    // the real state and receives its events.
+    checkExistingProcess([this, &args] { startForegroundProcess(args); });
   } else if (processMode == ProcessMode::Service) {
     startProcessFromDaemon();
   }
