@@ -19,10 +19,12 @@
 #include "platform/MSWindowsClipboardUTF16Converter.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <iterator>
 #include <string>
+#include <thread>
 
 #include <QByteArrayList>
 #include <QString>
@@ -113,7 +115,7 @@ static std::vector<std::string> readShellIdList(HGLOBAL handle)
 }
 
 // Read whatever file-bearing formats the OLE clipboard actually offers.
-static std::vector<std::string> readOleDropFiles()
+static std::vector<std::string> readOleDropFilesOnce()
 {
   std::vector<std::string> paths;
 
@@ -175,6 +177,31 @@ static std::vector<std::string> readOleDropFiles()
   }
 
   dataObject->Release();
+  return paths;
+}
+
+// Explorer renders CF_HDROP lazily: right after a Ctrl+C the clipboard holds
+// only a bare "DataObject" shell and GetData(CF_HDROP) fails with
+// DV_E_FORMATETC. The real formats appear once Explorer finishes rendering,
+// which can be hundreds of ms later. Retry the OLE read in place while the
+// clipboard is still held, so we don't snapshot an empty file list and wipe
+// the peer's clipboard with a 4-byte no-format payload.
+static std::vector<std::string> readOleDropFiles()
+{
+  constexpr int kMaxAttempts = 50;
+  constexpr int kRetryDelayMs = 100;
+  std::vector<std::string> paths;
+  for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+    paths = readOleDropFilesOnce();
+    if (!paths.empty())
+      return paths;
+    if (attempt < kMaxAttempts) {
+      LOG_DEBUG("file clip: OLE read empty (attempt %d/%d), waiting for Explorer to render",
+                attempt, kMaxAttempts);
+      std::this_thread::sleep_for(std::chrono::milliseconds(kRetryDelayMs));
+    }
+  }
+  LOG_WARN("file clip: OLE read gave up after %d attempts", kMaxAttempts);
   return paths;
 }
 
