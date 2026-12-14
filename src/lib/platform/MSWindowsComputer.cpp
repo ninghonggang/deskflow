@@ -1410,15 +1410,24 @@ void MSWindowsComputer::startClipboardRead()
   m_readingSequenceNumber = GetClipboardSequenceNumber();
   m_readingClipboard = std::make_unique<Clipboard>();
   // The clipboard is scoped to a desktop. A fresh std::thread inherits the
-  // process's initial desktop, which can differ from the interactive desktop
-  // the main thread runs on (core is launched by a Session-0 daemon). Opening
-  // the clipboard from the wrong desktop yields an always-empty clipboard even
-  // though GetClipboardSequenceNumber() (system-global) looks valid. Capture
-  // the main thread's desktop here and switch the reader thread onto it.
-  HDESK mainDesktop = GetThreadDesktop(GetCurrentThreadId());
-  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window, mainDesktop] {
-    if (mainDesktop != nullptr && !SetThreadDesktop(mainDesktop)) {
-      LOG_WARN("clipboard reader: SetThreadDesktop failed, error=%lu", GetLastError());
+  // process's initial desktop, which can be the Service desktop even though
+  // its name is also "Default" (core is launched by a Session-0 daemon).
+  // GetThreadDesktop() on the calling thread is NOT reliable: the clipboard
+  // callback may itself run on the wrong desktop, yielding a "Default" handle
+  // whose clipboard is always empty (formats=0) while the real interactive
+  // desktop has CF_HDROP. OpenInputDesktop() returns the desktop actually
+  // receiving user input -- the one Explorer copied files on. Verified:
+  // probe on interactive desktop saw CountClipboardFormats=16/CF_HDROP=true,
+  // while the reader thread saw 0/false with an identically-named "Default".
+  HDESK inputDesktop = OpenInputDesktop(0, FALSE, 0x0001 /* READ_OBJECTS */);
+  m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window, inputDesktop] {
+    if (inputDesktop != nullptr) {
+      if (!SetThreadDesktop(inputDesktop)) {
+        LOG_WARN("clipboard reader: SetThreadDesktop(inputDesktop) failed, error=%lu", GetLastError());
+      }
+      CloseDesktop(inputDesktop);
+    } else {
+      LOG_WARN("clipboard reader: OpenInputDesktop failed, error=%lu", GetLastError());
     }
     // Explorer renders CF_HDROP (file drops) through OLE. Initialize the same
     // single-threaded apartment the main thread uses so delayed rendering works.
