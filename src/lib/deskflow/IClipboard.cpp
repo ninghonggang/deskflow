@@ -8,12 +8,15 @@
 #include "deskflow/IClipboard.h"
 
 #include "base/Log.h"
+#include "deskflow/FileClip.h"
+#include "deskflow/ipc/CoreIpc.h"
 
 #include <algorithm>
 #include <assert.h>
 #include <vector>
 
 #include <QLocale>
+#include <QString>
 
 //
 // IClipboard
@@ -163,20 +166,45 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
   bool success = false;
   if (src->open(time)) {
     if (dst->open(time)) {
-      if (dst->empty()) {
-        for (const auto format : kCopyOrder) {
-          if (!src->has(format)) {
-            continue;
-          }
-          const auto data = src->get(format);
+      // Collect the formats before touching the destination. A source that
+      // refuses to share its file list must not leave a half copied clipboard
+      // behind: the peer would keep the files it had and lose everything
+      // else, and the local clipboard would be overwritten with a copy that
+      // is missing its files.
+      std::vector<std::pair<Format, std::string>> formats;
+      bool tooLarge = false;
+      for (const auto format : kCopyOrder) {
+        if (!src->has(format)) {
+          continue;
+        }
+        if (format == Format::FileList && src->fileListTooLarge()) {
+          // The files are over the sharing limit. Reading them would block the
+          // event thread for seconds and still not fit, and sharing only the
+          // remaining formats would replace the peer's clipboard with a partial
+          // copy of what the user copied, so refuse the whole clipboard.
+          const auto total = src->fileListSize();
+          const auto limit = deskflow::fileclip::maxPayloadSize();
+          LOG_WARN(
+              "clipboard: file list is over the sharing limit (%llu > %llu bytes), refusing to share the clipboard",
+              (unsigned long long)total, (unsigned long long)limit);
+          ipcSendToClient(QStringLiteral("clipboardOverLimit"), QStringLiteral("%1,%2").arg(total).arg(limit));
+          tooLarge = true;
+          break;
+        }
+        const auto data = src->get(format);
+        if (format == Format::FileList && data.empty()) {
           // An empty file payload means the source could not read the files it
           // offered (deleted, moved or unreadable). There is no such thing as
           // an empty file list, so drop the format instead of sending a
           // zero-length payload that would wipe the peer's clipboard.
-          if (format == Format::FileList && data.empty()) {
-            LOG_WARN("clipboard: dropping empty file list");
-            continue;
-          }
+          LOG_WARN("clipboard: dropping empty file list");
+          continue;
+        }
+        formats.emplace_back(format, data);
+      }
+
+      if (!tooLarge && dst->empty()) {
+        for (const auto &[format, data] : formats) {
           dst->add(format, data);
         }
         success = true;

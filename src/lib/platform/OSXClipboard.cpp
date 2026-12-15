@@ -297,6 +297,18 @@ std::string OSXClipboard::get(Format format) const
     const auto paths = readFileURLs(m_pboard);
     if (paths.empty())
       return {};
+    // Refuse an oversized file list before reading it: pulling hundreds of
+    // megabytes into memory blocks the core event thread for seconds, which
+    // freezes the mouse and lets the peer time the connection out.
+    const auto limit = deskflow::fileclip::maxPayloadSize();
+    if (limit > 0) {
+      const auto total = deskflow::fileclip::measure(paths);
+      if (total > limit) {
+        LOG_WARN(
+            "file clip: refusing to share %llu bytes, limit is %llu bytes", (unsigned long long)total, (unsigned long long)limit);
+        return {};
+      }
+    }
     ipcSendToClient(QStringLiteral("clipboardPreparing"));
     return deskflow::fileclip::pack(paths);
   }
@@ -312,6 +324,22 @@ std::string OSXClipboard::get(Format format) const
     LOG_DEBUG("unable to find converter for data");
   }
   return data;
+}
+
+uint64_t OSXClipboard::fileListSize() const
+{
+  if (m_pboard == nullptr)
+    return 0;
+  return deskflow::fileclip::measure(readFileURLs(m_pboard));
+}
+
+bool OSXClipboard::fileListTooLarge() const
+{
+  const auto limit = deskflow::fileclip::maxPayloadSize();
+  if (limit == 0)
+    return false;
+  const auto total = fileListSize();
+  return total > 0 && total > limit;
 }
 
 IOSXClipboardConverter *OSXClipboard::findConverter(Format format) const

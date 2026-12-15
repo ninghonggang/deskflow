@@ -19,6 +19,8 @@ private Q_SLOTS:
   void detectsCorruptedPayload();
   void rejectsTruncatedPayload();
   void stagedFilesSurviveWriter();
+  void measureSumsFileSizes();
+  void packRefusesOverLimit();
 
 private:
   Log m_log;

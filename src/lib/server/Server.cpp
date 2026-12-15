@@ -13,6 +13,7 @@
 #include "deskflow/AppUtil.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
+#include "deskflow/FileClip.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -1111,6 +1112,10 @@ void Server::processOptions()
       } else {
         m_maximumClipboardSize = static_cast<size_t>(value);
       }
+      // let the platform layer refuse an oversized file list before it is
+      // read into memory; reading hundreds of megabytes blocks the core
+      // event thread and freezes the mouse.
+      deskflow::fileclip::setMaxPayloadSize(m_maximumClipboardSize * 1024);
     }
   }
   if (m_relativeMoves && !newRelativeMoves) {
@@ -1164,8 +1169,14 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
 
   // ignore grab if sequence number is old.  always allow primary
   // computer to grab.
+  //
+  // Sequence numbers count the grabs one computer made, so they are only
+  // comparable while the same computer owns the clipboard. Another computer
+  // taking over starts a new count: comparing its numbers with the ones left
+  // by the previous owner would drop every grab it makes.
   ClipboardInfo &clipboard = m_clipboards[info->m_id];
-  if (grabber != m_primaryClient && info->m_sequenceNumber < clipboard.m_clipboardSeqNum) {
+  const bool wasOwner = clipboard.m_clipboardOwner == getName(grabber);
+  if (grabber != m_primaryClient && wasOwner && info->m_sequenceNumber < clipboard.m_clipboardSeqNum) {
     LOG_DEBUG("ignored computer \"%s\" grab of clipboard %d", getName(grabber).c_str(), info->m_id);
     return;
   }
@@ -1432,17 +1443,26 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
 {
   ClipboardInfo &clipboard = m_clipboards[id];
 
+  // only the computer that owns the clipboard can update it; data from a
+  // computer that has since lost ownership is a late arrival
+  if (getName(sender) != clipboard.m_clipboardOwner) {
+    LOG_INFO("ignored computer \"%s\" update of clipboard %d (not the owner)", getName(sender).c_str(), id);
+    return;
+  }
+
   // ignore update if sequence number is old
   if (seqNum < clipboard.m_clipboardSeqNum) {
     LOG_INFO("ignored computer \"%s\" update of clipboard %d (mis-sequenced)", getName(sender).c_str(), id);
     return;
   }
 
-  // should be the expected client
-  assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
-
-  // get data
-  sender->getClipboard(id, &clipboard.m_clipboard);
+  // get data. A sender that refuses to share its clipboard (for example a
+  // file list over the size limit) must not replace what the peer holds, and
+  // must not be read again and again.
+  if (!sender->getClipboard(id, &clipboard.m_clipboard)) {
+    LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (refused or unsupported)", getName(sender).c_str(), id);
+    return;
+  }
 
   std::string data = clipboard.m_clipboard.marshall();
   if (data.size() > m_maximumClipboardSize * 1024) {

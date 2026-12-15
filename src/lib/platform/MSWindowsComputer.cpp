@@ -440,17 +440,16 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
     // which time delayed rendering has completed.
     const auto snapshotData = m_clipboardSnapshot->marshall();
     if (snapshotData.size() > 4) {
-      Clipboard::copy(dst, m_clipboardSnapshot.get());
-      return true;
+      return Clipboard::copy(dst, m_clipboardSnapshot.get());
     }
     LOG_INFO("file clip: empty clipboard snapshot (seq=%u), re-reading synchronously",
              m_snapshotSequenceNumber);
   }
 
   MSWindowsClipboard src(m_window);
-  Clipboard::copy(dst, &src);
+  const bool copied = Clipboard::copy(dst, &src);
   src.logUnreadableFormats();
-  return true;
+  return copied;
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1407,6 +1406,7 @@ void MSWindowsComputer::startClipboardRead()
   // a read waits for the source app to render its data, which takes seconds for a large copy
   LOG_DEBUG("reading clipboard in the background");
   m_readingSequenceNumber = GetClipboardSequenceNumber();
+  m_readingRefused = false;
   m_readingClipboard = std::make_unique<Clipboard>();
   m_clipboardReader = std::thread([this, clipboard = m_readingClipboard.get(), window = m_window] {
     // Reading CF_HDROP makes the source app render its data through an OLE
@@ -1444,6 +1444,13 @@ void MSWindowsComputer::startClipboardRead()
         // accepts this snapshot instead of re-reading it as stale.
         m_readingSequenceNumber = seqAfter;
         captured = true;
+      } else if (!copied && src.fileListTooLarge()) {
+        // The files on the clipboard are over the sharing limit. Reading them
+        // again would give the same answer, so stop retrying and keep them
+        // local: claiming the clipboard would only clear the peer's copy.
+        // IClipboard::copy() has already logged it and told the gui.
+        m_readingRefused = true;
+        break;
       } else {
         LOG_DEBUG("file clip: clipboard not stable/empty (attempt %d/%d, seq %u->%u), retrying",
                   attempt + 1, kMaxAttempts, seqBefore, seqAfter);
@@ -1465,6 +1472,11 @@ void MSWindowsComputer::onClipboardRead()
   m_clipboardReader.join();
   if (MSWindowsClipboard::isOwnedByDeskflow()) {
     LOG_DEBUG("discarding clipboard read, %s wrote the clipboard since", kAppId);
+  } else if (m_readingRefused) {
+    // The files are over the sharing limit and stayed local. Do not report a
+    // grab: taking the clipboard would clear the peer's clipboard, only for
+    // the copy to be refused.
+    LOG_DEBUG("discarding clipboard read, files are over the sharing limit");
   } else if (GetClipboardSequenceNumber() != m_readingSequenceNumber) {
     startClipboardRead();
   } else {

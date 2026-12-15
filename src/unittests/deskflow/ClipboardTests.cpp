@@ -10,6 +10,50 @@
 
 #include "deskflow/Clipboard.h"
 
+namespace {
+
+//! A platform clipboard offering text beside a file list that is over the limit
+class OversizedFileClipboard : public IClipboard
+{
+public:
+  bool empty() override
+  {
+    return true;
+  }
+  void add(Format, const std::string &) override
+  {
+  }
+  bool open(Time) const override
+  {
+    return true;
+  }
+  void close() const override
+  {
+  }
+  Time getTime() const override
+  {
+    return 0;
+  }
+  bool has(Format format) const override
+  {
+    return format == Format::Text || format == Format::FileList;
+  }
+  std::string get(Format format) const override
+  {
+    return format == Format::Text ? std::string("text beside the files") : std::string();
+  }
+  uint64_t fileListSize() const override
+  {
+    return 512 * 1024 * 1024;
+  }
+  bool fileListTooLarge() const override
+  {
+    return true;
+  }
+};
+
+} // namespace
+
 void ClipboardTests::initTestCase()
 {
   m_log.setFilter(LogLevel::Level::Verbose);
@@ -299,6 +343,29 @@ void ClipboardTests::copy_emptyFileList_isNotCopied()
 
   QVERIFY(destination.open(0));
   QVERIFY(!destination.has(IClipboard::Format::FileList));
+}
+
+void ClipboardTests::copy_oversizedFileList_refusesWholeClipboard()
+{
+  // The source offers text beside a file list that is over the sharing limit.
+  // Sharing the text on its own would replace the peer's clipboard with a
+  // partial copy that silently lost the files, so the whole copy is refused
+  // and the destination keeps what it had.
+  OversizedFileClipboard source;
+
+  Clipboard destination;
+  QVERIFY(destination.open(0));
+  QVERIFY(destination.empty());
+  destination.add(IClipboard::Format::Text, kTestString1);
+  destination.close();
+
+  QVERIFY(!IClipboard::copy(&destination, &source));
+
+  QVERIFY(destination.open(0));
+  QVERIFY(destination.has(IClipboard::Format::Text));
+  QCOMPARE(destination.get(IClipboard::Format::Text), kTestString1);
+  QVERIFY(!destination.has(IClipboard::Format::FileList));
+  destination.close();
 }
 
 void ClipboardTests::sourceToSend_pngAndJpeg_sendsOnlyPng()

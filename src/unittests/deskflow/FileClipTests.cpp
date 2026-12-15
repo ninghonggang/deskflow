@@ -125,4 +125,30 @@ void FileClipTests::stagedFilesSurviveWriter()
   QCOMPARE(in.readAll().toStdString(), std::string("must survive"));
 }
 
+void FileClipTests::measureSumsFileSizes()
+{
+  QTemporaryDir dir;
+  const auto a = writeFile(dir.path(), "a.bin", std::string(1234, 'a'));
+  const auto b = writeFile(dir.path(), "b.bin", std::string(4321, 'b'));
+  QCOMPARE(deskflow::fileclip::measure({a, b}), static_cast<uint64_t>(5555));
+  QCOMPARE(deskflow::fileclip::measure({}), static_cast<uint64_t>(0));
+}
+
+void FileClipTests::packRefusesOverLimit()
+{
+  QTemporaryDir dir;
+  const auto path = writeFile(dir.path(), "big.bin", std::string(4096, 'x'));
+  QVERIFY(!path.empty());
+
+  deskflow::fileclip::setMaxPayloadSize(1024);
+  QCOMPARE(deskflow::fileclip::maxPayloadSize(), static_cast<uint64_t>(1024));
+  // Over the limit: the payload must not be built at all, so the caller can
+  // refuse the clipboard without pulling the file into memory.
+  QVERIFY(deskflow::fileclip::pack({path}).empty());
+
+  deskflow::fileclip::setMaxPayloadSize(0);
+  QCOMPARE(deskflow::fileclip::maxPayloadSize(), static_cast<uint64_t>(0));
+  QVERIFY(!deskflow::fileclip::pack({path}).empty());
+}
+
 QTEST_MAIN(FileClipTests)

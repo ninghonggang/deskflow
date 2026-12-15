@@ -341,6 +341,18 @@ std::string MSWindowsClipboard::get(Format format) const
       LOG_INFO("file clip: no paths read from CF_HDROP (handle=%p, formats=%d)", handle, CountClipboardFormats());
       return {};
     }
+    // Refuse an oversized file list before reading it: pulling hundreds of
+    // megabytes into memory blocks the core event thread for seconds, which
+    // freezes the mouse and lets the peer time the connection out.
+    const auto limit = deskflow::fileclip::maxPayloadSize();
+    if (limit > 0) {
+      const auto total = deskflow::fileclip::measure(paths);
+      if (total > limit) {
+        LOG_WARN(
+            "file clip: refusing to share %llu bytes, limit is %llu bytes", (unsigned long long)total, (unsigned long long)limit);
+        return {};
+      }
+    }
     LOG_INFO("file clip: read %zu path(s) from CF_HDROP, packing", paths.size());
     ipcSendToClient(QStringLiteral("clipboardPreparing"));
     return deskflow::fileclip::pack(paths);
@@ -355,6 +367,22 @@ std::string MSWindowsClipboard::get(Format format) const
     LOG_WARN("clipboard has nothing to send for format: %d", format);
   }
   return data;
+}
+
+uint64_t MSWindowsClipboard::fileListSize() const
+{
+  if (IsClipboardFormatAvailable(CF_HDROP) == FALSE)
+    return 0;
+  return deskflow::fileclip::measure(readDropFiles(GetClipboardData(CF_HDROP)));
+}
+
+bool MSWindowsClipboard::fileListTooLarge() const
+{
+  const auto limit = deskflow::fileclip::maxPayloadSize();
+  if (limit == 0)
+    return false;
+  const auto total = fileListSize();
+  return total > 0 && total > limit;
 }
 
 bool MSWindowsClipboard::isAvailable(Format format) const

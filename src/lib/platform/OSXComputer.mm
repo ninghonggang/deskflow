@@ -228,10 +228,13 @@ void *OSXComputer::getEventTarget() const
   return const_cast<OSXComputer *>(this);
 }
 
-bool OSXComputer::getClipboard(ClipboardID, IClipboard *dst) const
+bool OSXComputer::getClipboard(ClipboardID id, IClipboard *dst) const
 {
-  Clipboard::copy(dst, &m_pasteboard);
-  return true;
+  // macOS has one pasteboard, there is no separate selection.
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+  return Clipboard::copy(dst, &m_pasteboard);
 }
 
 void OSXComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -872,10 +875,18 @@ void OSXComputer::stopClipboardPoll()
 void OSXComputer::checkClipboards()
 {
   LOG_VERBOSE("checking clipboard");
-  if (m_pasteboard.synchronize()) {
-    LOG_DEBUG("clipboard changed");
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
+  if (!m_pasteboard.synchronize()) {
+    return;
   }
+  // An oversized file list cannot be shared. Do not claim the clipboard for
+  // it either: taking it would clear the clipboard the peer holds, only for
+  // the copy to be refused, and reading it would stall the event thread.
+  if (m_pasteboard.has(IClipboard::Format::FileList) && m_pasteboard.fileListTooLarge()) {
+    LOG_WARN("file clip: clipboard files are over the sharing limit, not sharing it");
+    return;
+  }
+  LOG_DEBUG("clipboard changed");
+  sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
 }
 
 void OSXComputer::openScreensaver(bool notify)

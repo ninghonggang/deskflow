@@ -34,6 +34,8 @@ public:
   Time getTime() const override;
   bool has(Format) const override;
   std::string get(Format) const override;
+  uint64_t fileListSize() const override;
+  bool fileListTooLarge() const override;
 
   bool synchronize();
 

@@ -312,6 +312,8 @@ private:
   std::thread m_clipboardReader;
   std::unique_ptr<Clipboard> m_readingClipboard;
   DWORD m_readingSequenceNumber = 0;
+  //! The background read gave up because the files are over the sharing limit
+  bool m_readingRefused = false;
   std::unique_ptr<Clipboard> m_clipboardSnapshot;
   DWORD m_snapshotSequenceNumber = 0;
 

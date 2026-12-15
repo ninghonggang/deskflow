@@ -137,6 +137,29 @@ public:
   */
   virtual std::string get(Format) const = 0;
 
+  //! Total size in bytes of the files this clipboard offers
+  /*!
+  The files are measured without reading them, so this is cheap even for a
+  very large file list. Zero when the clipboard offers no files.
+  */
+  virtual uint64_t fileListSize() const
+  {
+    return 0;
+  }
+
+  //! Whether the file list of this clipboard is over the sharing limit
+  /*!
+  A platform clipboard measures the files it holds before it reads them: an
+  oversized file list is never read, so it cannot freeze the event thread.
+  The clipboard must then not be shared at all, because sharing the remaining
+  formats would replace the peer's clipboard with a copy that silently lost
+  its files. Valid between open() and close().
+  */
+  virtual bool fileListTooLarge() const
+  {
+    return false;
+  }
+
   //! Marshall clipboard data
   /*!
   Merge \p clipboard's data into a single buffer that can be later

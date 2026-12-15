@@ -19,6 +19,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
+#include "deskflow/FileClip.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
@@ -346,6 +347,10 @@ void Client::setOptions(const OptionsList &options)
       index++;
       if (index != options.end()) {
         m_maximumClipboardSize = *index;
+        // let the platform layer refuse an oversized file list before it is
+        // read into memory; reading hundreds of megabytes blocks the core
+        // event thread and freezes the mouse.
+        deskflow::fileclip::setMaxPayloadSize(m_maximumClipboardSize * 1024);
       }
     } else if (id == kOptionRelativeMouseMoves) {
       index++;

@@ -14,17 +14,19 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
-
 namespace deskflow::fileclip {
 
 namespace {
+
+//! Largest payload that may be shared through the file clipboard, in bytes.
+//! Zero means no limit.
+std::atomic<uint64_t> g_maxPayloadSize{0};
 
 void putU32(std::string &out, uint32_t v)
 {
   for (int shift = 24; shift >= 0; shift -= 8)
     out.push_back(static_cast<char>((v >> shift) & 0xff));
 }
-
 void putU64(std::string &out, uint64_t v)
 {
   for (int shift = 56; shift >= 0; shift -= 8)
@@ -56,6 +58,16 @@ bool getU64(const std::string &in, size_t &pos, uint64_t &v)
 
 } // namespace
 
+void setMaxPayloadSize(uint64_t bytes)
+{
+  g_maxPayloadSize.store(bytes, std::memory_order_relaxed);
+}
+
+uint64_t maxPayloadSize()
+{
+  return g_maxPayloadSize.load(std::memory_order_relaxed);
+}
+
 std::string sha256(const std::string &data)
 {
   const auto digest = QCryptographicHash::hash(QByteArray::fromRawData(data.data(), static_cast<qsizetype>(data.size())),
@@ -72,6 +84,17 @@ std::string pack(const std::vector<std::string> &paths)
   const auto manifest = filedrag::buildManifest(paths, sources);
   if (manifest.entries.empty())
     return {};
+
+  // Refuse before reading anything: the callers measure first, but the files
+  // can grow between measuring and packing, and packing pulls every file into
+  // memory at once.
+  const auto limit = maxPayloadSize();
+  if (limit > 0 && manifest.totalSize() > limit) {
+    LOG_WARN(
+        "file clip: refusing to pack %llu bytes, limit is %llu bytes",
+        (unsigned long long)manifest.totalSize(), (unsigned long long)limit);
+    return {};
+  }
 
   const std::string manifestBytes = manifest.serialize();
   const size_t fileCount = manifest.fileCount();
@@ -125,6 +148,18 @@ std::string pack(const std::vector<std::string> &paths)
   }
   LOG_INFO("file clip: packed %zu file(s), %zu bytes", fileCount, out.size());
   return out;
+}
+
+uint64_t measure(const std::vector<std::string> &paths)
+{
+  if (paths.empty())
+    return 0;
+
+  std::vector<std::filesystem::path> sources;
+  const auto manifest = filedrag::buildManifest(paths, sources);
+  if (manifest.entries.empty())
+    return 0;
+  return manifest.totalSize();
 }
 
 std::optional<Unpacked> unpack(const std::string &payload)
