@@ -407,4 +407,34 @@ void ClipboardTests::sourceToSend_webpBesidePng_sendsOnlyPng()
   QVERIFY(!IClipboard::sourceToSend(IClipboard::Format::WebP, available));
 }
 
+void ClipboardTests::findFormatInPayload_reportsFileList()
+{
+  using Presence = IClipboard::FormatPresence;
+
+  // Text alone: the headers arrive in full, so the missing file list is known.
+  Clipboard text;
+  QVERIFY(text.open(0));
+  QVERIFY(text.empty());
+  text.add(IClipboard::Format::Text, kTestString1);
+  text.close();
+  const auto textPayload = text.marshall();
+  QCOMPARE(IClipboard::findFormatInPayload(textPayload, IClipboard::Format::FileList), Presence::Absent);
+  QCOMPARE(IClipboard::findFormatInPayload(textPayload, IClipboard::Format::Text), Presence::Present);
+
+  // A file payload after the text.
+  const std::string filePayload(64, 'f');
+  Clipboard files;
+  QVERIFY(files.open(0));
+  QVERIFY(files.empty());
+  files.add(IClipboard::Format::Text, kTestString1);
+  files.add(IClipboard::Format::FileList, filePayload);
+  files.close();
+  const auto filesPayload = files.marshall();
+  QCOMPARE(IClipboard::findFormatInPayload(filesPayload, IClipboard::Format::FileList), Presence::Present);
+
+  // A partial payload that stops before the file header does not decide it.
+  const std::string_view partial(filesPayload.data(), 8);
+  QCOMPARE(IClipboard::findFormatInPayload(partial, IClipboard::Format::FileList), Presence::Unknown);
+}
+
 QTEST_MAIN(ClipboardTests)

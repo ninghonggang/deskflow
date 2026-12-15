@@ -8,6 +8,7 @@
 
 #include "base/Log.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/IClipboard.h"
 #include "deskflow/ProtocolUtil.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "io/IStream.h"
@@ -56,16 +57,29 @@ bool ClientProxy1_6::recvClipboard()
   );
 
   if (r == TransferState::Started) {
-    size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
-    ipcSendToClient(
-        QStringLiteral("clipboardReceiving"), QStringLiteral("%1,%2").arg(size).arg(QString::fromStdString(getName()))
-    );
+    // The format headers are in the chunks, not in the start message: wait
+    // for the first one before telling the GUI this is a file transfer.
+    m_clipboardReceiveIsFile = -1;
   } else if (r == TransferState::InProgress) {
-    ipcSendClipboardProgress(
-        QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
-        static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)),
-        QString::fromStdString(getName())
-    );
+    if (m_clipboardReceiveIsFile < 0) {
+      const auto presence = IClipboard::findFormatInPayload(m_clipboardDataCached, IClipboard::Format::FileList);
+      if (presence != IClipboard::FormatPresence::Unknown) {
+        m_clipboardReceiveIsFile = presence == IClipboard::FormatPresence::Present ? 1 : 0;
+        if (m_clipboardReceiveIsFile == 1) {
+          size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
+          ipcSendToClient(
+              QStringLiteral("clipboardReceiving"), QStringLiteral("%1,%2").arg(size).arg(QString::fromStdString(getName()))
+          );
+        }
+      }
+    }
+    if (m_clipboardReceiveIsFile == 1) {
+      ipcSendClipboardProgress(
+          QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
+          static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)),
+          QString::fromStdString(getName())
+      );
+    }
   } else if (r == TransferState::Finished) {
     LOG_DEBUG("received clipboard %d from \"%s\", sequence: %u", id, getName().c_str(), seq);
     // save clipboard
@@ -73,6 +87,7 @@ bool ClientProxy1_6::recvClipboard()
     m_clipboard[id].m_sequenceNumber = seq;
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
+    m_clipboardReceiveIsFile = -1;
     ipcSendToClient(QStringLiteral("clipboardReceived"), QString::fromStdString(getName()));
 
     // notify
@@ -81,6 +96,7 @@ bool ClientProxy1_6::recvClipboard()
     info->m_sequenceNumber = seq;
     m_events->addEvent(Event(EventTypes::ClipboardChanged, getEventTarget(), info));
   } else if (r == TransferState::Error) {
+    m_clipboardReceiveIsFile = -1;
     return false;
   }
 

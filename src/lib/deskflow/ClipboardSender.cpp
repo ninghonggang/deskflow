@@ -10,6 +10,7 @@
 #include "base/IEventQueue.h"
 #include "base/Log.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/IClipboard.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "io/IStream.h"
 
@@ -60,10 +61,16 @@ void ClipboardSender::beginTransfer(ClipboardID id, Transfer transfer)
   m_currentId = id;
   m_sent = 0;
   m_sending = true;
+  // Only a file transfer is worth a progress window: copying a large image or a
+  // long text would otherwise pop it up and close again within a second.
+  m_currentIsFile = IClipboard::findFormatInPayload(m_current.data, IClipboard::Format::FileList) ==
+                    IClipboard::FormatPresence::Present;
   m_sinceStart.start();
-  ipcSendToClient(
-      QStringLiteral("clipboardSending"), QStringLiteral("%1,%2").arg(m_current.data.size()).arg(m_peerName)
-  );
+  if (m_currentIsFile) {
+    ipcSendToClient(
+        QStringLiteral("clipboardSending"), QStringLiteral("%1,%2").arg(m_current.data.size()).arg(m_peerName)
+    );
+  }
 
   const std::unique_ptr<ClipboardChunk> start(
       ClipboardChunk::start(id, m_current.sequence, std::to_string(m_current.data.size()))
@@ -85,9 +92,11 @@ void ClipboardSender::sendNextChunk()
     );
     ClipboardChunk::send(m_stream, *chunk);
     m_sent += size;
-    ipcSendClipboardProgress(
-        QStringLiteral("sending"), static_cast<qint64>(m_sent), static_cast<qint64>(m_current.data.size()), m_peerName
-    );
+    if (m_currentIsFile) {
+      ipcSendClipboardProgress(
+          QStringLiteral("sending"), static_cast<qint64>(m_sent), static_cast<qint64>(m_current.data.size()), m_peerName
+      );
+    }
   } else {
     const std::unique_ptr<ClipboardChunk> end(ClipboardChunk::end(m_currentId, m_current.sequence));
     ClipboardChunk::send(m_stream, *end);

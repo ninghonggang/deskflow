@@ -143,4 +143,6 @@ private:
   ClipboardSender m_clipboardSender;
   std::string m_clipboardDataCached;
   ClipboardChunkAssemblyState m_clipboardChunkState;
+  //! Whether the transfer being received carries files: -1 unknown yet, 0 no, 1 yes
+  int m_clipboardReceiveIsFile = -1;
 };

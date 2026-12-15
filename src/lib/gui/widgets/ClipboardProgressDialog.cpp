@@ -6,11 +6,15 @@
 #include "ClipboardProgressDialog.h"
 
 #include <QCloseEvent>
+#include <QCursor>
+#include <QFont>
+#include <QGuiApplication>
 #include <QHBoxLayout>
-#include <QIcon>
 #include <QLabel>
 #include <QProgressBar>
+#include <QScreen>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace {
@@ -23,18 +27,44 @@ QString formatBytes(qint64 bytes)
 } // namespace
 
 ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
-    : QDialog{parent},
+    : QDialog{
+          parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus
+      },
       m_prepareTimer{new QTimer(this)},
       m_closeTimer{new QTimer(this)}
 {
   setWindowTitle(tr("File transfer"));
   setModal(false);
-  // A separate top level window: it must stay visible while the user is
-  // working in another application (the file manager they copied from).
-  setWindowFlags(Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowStaysOnTopHint);
+  // A notice in a corner: it must neither activate nor take the keyboard focus
+  // from the application the user is typing in, and it has to stay visible
+  // while another application is in front.
+  setAttribute(Qt::WA_ShowWithoutActivating, true);
+  setAttribute(Qt::WA_MacAlwaysShowToolWindow, true);
+  setFocusPolicy(Qt::NoFocus);
 
   auto *layout = new QVBoxLayout(this);
-  layout->setSpacing(10);
+  layout->setContentsMargins(14, 10, 14, 12);
+  layout->setSpacing(8);
+
+  auto *header = new QHBoxLayout;
+  header->setSpacing(6);
+  auto *heading = new QLabel(tr("File transfer"), this);
+  auto headingFont = heading->font();
+  headingFont.setBold(true);
+  heading->setFont(headingFont);
+  header->addWidget(heading);
+  header->addStretch(1);
+
+  auto *hideButton = new QToolButton(this);
+  hideButton->setAutoRaise(true);
+  hideButton->setFocusPolicy(Qt::NoFocus);
+  hideButton->setCursor(Qt::PointingHandCursor);
+  hideButton->setText(QStringLiteral("\u2715"));
+  hideButton->setToolTip(tr("Hide"));
+  connect(hideButton, &QToolButton::clicked, this, &QDialog::hide);
+  header->addWidget(hideButton);
+  layout->addLayout(header);
+
   layout->addWidget(createRow(m_sending, QIcon::fromTheme(QStringLiteral("cloud-upload"))));
   layout->addWidget(createRow(m_receiving, QIcon::fromTheme(QStringLiteral("cloud-download"))));
 
@@ -60,7 +90,7 @@ QWidget *ClipboardProgressDialog::createRow(Row &row, const QIcon &icon)
   layout->setContentsMargins(0, 0, 0, 0);
 
   auto *iconLabel = new QLabel(box);
-  iconLabel->setPixmap(icon.pixmap(QSize(32, 32)));
+  iconLabel->setPixmap(icon.pixmap(QSize(28, 28)));
   layout->addWidget(iconLabel, 0, Qt::AlignTop);
 
   auto *right = new QVBoxLayout;
@@ -69,6 +99,7 @@ QWidget *ClipboardProgressDialog::createRow(Row &row, const QIcon &icon)
   row.bar = new QProgressBar(box);
   row.bar->setTextVisible(false);
   row.bar->setRange(0, 100);
+  row.bar->setFocusPolicy(Qt::NoFocus);
   row.status = new QLabel(box);
   right->addWidget(row.title);
   right->addWidget(row.bar);
@@ -118,12 +149,39 @@ void ClipboardProgressDialog::updateTitle(Row &row)
   }
 }
 
+void ClipboardProgressDialog::placeInCorner()
+{
+  adjustSize();
+  const QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
+  if (screen == nullptr) {
+    screen = QGuiApplication::primaryScreen();
+  }
+  if (screen == nullptr) {
+    return;
+  }
+  const QRect area = screen->availableGeometry();
+  const QSize hint = sizeHint();
+  move(
+      area.x() + area.width() - hint.width() - kCornerMargin, area.y() + area.height() - hint.height() - kCornerMargin
+  );
+}
+
+void ClipboardProgressDialog::keepInCorner()
+{
+  if (isHidden()) {
+    return;
+  }
+  placeInCorner();
+}
+
 void ClipboardProgressDialog::showWindow()
 {
   if (isHidden()) {
+    placeInCorner();
     show();
+  } else {
+    keepInCorner();
   }
-  raise();
 }
 
 void ClipboardProgressDialog::showPreparing()
@@ -154,6 +212,9 @@ void ClipboardProgressDialog::startTransfer(const QString &direction, qint64 tot
     // Not worth a window; a preparing state for this transfer is dropped too.
     if (row.preparing) {
       resetRow(row);
+      if (!m_sending.active && !m_receiving.active) {
+        hide();
+      }
     }
     return;
   }
@@ -200,6 +261,7 @@ void ClipboardProgressDialog::updateTransfer(
     row.bar->setRange(0, 100);
     row.bar->setValue(0);
     updateTitle(row);
+    keepInCorner();
   }
   const qint64 clamped = qBound<qint64>(0, sent, total);
   const int percent = static_cast<int>(clamped * 100 / total);

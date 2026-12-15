@@ -27,6 +27,7 @@ private Q_SLOTS:
   void unmarshall_emptyFileList_keepsExistingClipboard();
   void copy_emptyFileList_isNotCopied();
   void copy_oversizedFileList_refusesWholeClipboard();
+  void findFormatInPayload_reportsFileList();
   void sourceToSend_pngAndJpeg_sendsOnlyPng();
   void sourceToSend_bitmapOnly_sendsBitmapAsPng();
   void sourceToSend_bitmapBesideJpeg_sendsOnlyJpeg();

@@ -57,6 +57,7 @@ private:
   ClipboardID m_currentId = 0;
   size_t m_sent = 0;
   bool m_sending = false;
+  bool m_currentIsFile = false;
   std::array<std::optional<Transfer>, kClipboardEnd> m_queued;
   QElapsedTimer m_sinceStart;
 };

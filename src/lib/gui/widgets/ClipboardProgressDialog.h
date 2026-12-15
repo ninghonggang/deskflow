@@ -13,14 +13,16 @@ class QProgressBar;
 class QTimer;
 class QWidget;
 
-//! One small window that shows the file clipboard transfers of this computer.
+//! One small notice in the corner that shows the file transfers of this computer.
 //!
 //! The core reports every 64 KiB chunk of a transfer. Turning each of those
 //! into a tray balloon queued minutes of stale progress after the transfer
-//! had already finished, so the dialog is shown once per transfer instead:
-//! it has a progress bar per direction, the user may hide it while it runs
-//! and bring it back from the status bar, and it closes itself five seconds
-//! after the last transfer completed.
+//! had already finished, so the notice is shown once per file transfer
+//! instead: it has a progress bar per direction, the user may hide it while
+//! it runs and bring it back from the status bar, and it closes itself five
+//! seconds after the last transfer completed. It never activates or takes the
+//! keyboard focus: it is placed in a corner without interrupting what the user
+//! is typing in.
 class ClipboardProgressDialog : public QDialog
 {
   Q_OBJECT
@@ -62,6 +64,8 @@ private:
   void resetRow(Row &row);
   void updateTitle(Row &row);
   void showWindow();
+  void placeInCorner();
+  void keepInCorner();
   void scheduleClose();
   void finishTransferInternal(Row &row);
 
@@ -70,6 +74,8 @@ private:
   //! Packing a small file list finishes well within this, so it stays silent.
   static constexpr int kPrepareDelayMs = 300;
   static constexpr int kCloseDelayMs = 5000;
+  //! Gap between the notice and the edge of the screen.
+  static constexpr int kCornerMargin = 16;
 
   Row m_sending;
   Row m_receiving;

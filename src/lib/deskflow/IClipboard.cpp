@@ -103,6 +103,35 @@ void IClipboard::unmarshall(IClipboard *clipboard, const std::string_view &data,
   clipboard->close();
 }
 
+IClipboard::FormatPresence IClipboard::findFormatInPayload(const std::string_view &data, Format format)
+{
+  const char *index = data.data();
+  const char *const end = index + data.size();
+  if (end - index < 4) {
+    return FormatPresence::Unknown;
+  }
+  const uint32_t numFormats = readUInt32(index);
+  index += 4;
+  for (uint32_t i = 0; i < numFormats; ++i) {
+    if (end - index < 8) {
+      return FormatPresence::Unknown;
+    }
+    const auto id = static_cast<Format>(readUInt32(index));
+    const uint32_t size = readUInt32(index + 4);
+    index += 8;
+    if (id == format) {
+      // An empty file list is dropped on unmarshall: the sender could not read
+      // the files it offered, so it is not a file transfer.
+      return size == 0 ? FormatPresence::Absent : FormatPresence::Present;
+    }
+    if (size > static_cast<size_t>(end - index)) {
+      return FormatPresence::Unknown;
+    }
+    index += size;
+  }
+  return FormatPresence::Absent;
+}
+
 std::string IClipboard::marshall(const IClipboard *clipboard)
 {
   // return data format:

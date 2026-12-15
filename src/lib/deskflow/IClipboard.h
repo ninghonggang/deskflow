@@ -160,6 +160,20 @@ public:
     return false;
   }
 
+  //! Whether a format is in a marshalled clipboard payload
+  /*!
+  Scans only the format headers, so a partial payload is enough to answer for
+  the formats whose headers arrived. Unknown when what was received so far does
+  not decide it yet.
+  */
+  enum class FormatPresence
+  {
+    Absent,
+    Present,
+    Unknown
+  };
+  static FormatPresence findFormatInPayload(const std::string_view &data, Format format);
+
   //! Marshall clipboard data
   /*!
   Merge \p clipboard's data into a single buffer that can be later

@@ -540,15 +540,28 @@ void ServerProxy::setClipboard()
   );
 
   if (r == TransferState::Started) {
-    size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
-    ipcSendToClient(QStringLiteral("clipboardReceiving"), QString::number(size));
+    // The format headers are in the chunks, not in the start message: wait
+    // for the first one before telling the GUI this is a file transfer.
+    m_clipboardReceiveIsFile = -1;
   } else if (r == TransferState::InProgress) {
-    // The peer is the server, which has no name here: an empty peer is shown
-    // as the remote host, the same way clipboardReceiving reports it.
-    ipcSendClipboardProgress(
-        QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
-        static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)), QString()
-    );
+    if (m_clipboardReceiveIsFile < 0) {
+      const auto presence = IClipboard::findFormatInPayload(m_clipboardDataCached, IClipboard::Format::FileList);
+      if (presence != IClipboard::FormatPresence::Unknown) {
+        m_clipboardReceiveIsFile = presence == IClipboard::FormatPresence::Present ? 1 : 0;
+        if (m_clipboardReceiveIsFile == 1) {
+          size_t size = ClipboardChunk::getExpectedSize(m_clipboardChunkState);
+          ipcSendToClient(QStringLiteral("clipboardReceiving"), QString::number(size));
+        }
+      }
+    }
+    if (m_clipboardReceiveIsFile == 1) {
+      // The peer is the server, which has no name here: an empty peer is shown
+      // as the remote host, the same way clipboardReceiving reports it.
+      ipcSendClipboardProgress(
+          QStringLiteral("receiving"), static_cast<qint64>(m_clipboardDataCached.size()),
+          static_cast<qint64>(ClipboardChunk::getExpectedSize(m_clipboardChunkState)), QString()
+      );
+    }
   } else if (r == TransferState::Finished) {
     // forward
     Clipboard clipboard;
@@ -556,10 +569,12 @@ void ServerProxy::setClipboard()
     m_client->setClipboard(id, &clipboard);
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();
+    m_clipboardReceiveIsFile = -1;
 
     LOG_INFO("clipboard was updated");
     ipcSendToClient(QStringLiteral("clipboardReceived"));
   } else if (r == TransferState::Error) {
+    m_clipboardReceiveIsFile = -1;
     requestDisconnect("invalid clipboard data from server");
   }
 }
