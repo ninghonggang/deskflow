@@ -111,6 +111,8 @@ add_library(${target} STATIC
   widgets/RemoveComputerWidget.h
   widgets/SearchWidget.h
   widgets/SearchWidget.cpp
+  widgets/ClipboardProgressDialog.cpp
+  widgets/ClipboardProgressDialog.h
   widgets/StatusBar.cpp
   widgets/StatusBar.h
   widgets/SettingsDialogButtonBox.cpp

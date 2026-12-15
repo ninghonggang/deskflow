@@ -28,6 +28,7 @@
 #include "gui/TlsUtility.h"
 #include "gui/core/CoreProcess.h"
 #include "gui/ipc/DaemonIpcClient.h"
+#include "gui/widgets/ClipboardProgressDialog.h"
 #include "gui/widgets/LogDock.h"
 #include "net/FingerprintDatabase.h"
 #include "widgets/StatusBar.h"
@@ -67,6 +68,7 @@ MainWindow::MainWindow()
       m_daemonIpcClient{new ipc::DaemonIpcClient(this)},
       m_logDock{new LogDock(this)},
       m_statusBar{new StatusBar(this)},
+      m_clipboardProgress{new ClipboardProgressDialog},
       m_menuFile{new QMenu(this)},
       m_menuEdit{new QMenu(this)},
       m_menuView{new QMenu(this)},
@@ -174,6 +176,9 @@ MainWindow::~MainWindow()
 
   m_guiDupeChecker->close();
   m_coreProcess.cleanup();
+
+  delete m_clipboardProgress;
+  m_clipboardProgress = nullptr;
 }
 
 void MainWindow::restoreWindow()
@@ -258,35 +263,31 @@ void MainWindow::connectSlots()
   );
   connect(&m_coreProcess, &CoreProcess::securityLevelChanged, m_statusBar, &StatusBar::setSecurityLevel);
   connect(&m_coreProcess, &CoreProcess::clipboardSending, m_statusBar, &StatusBar::showClipboardSending);
-  const auto formatClipboardBytes = [](qint64 bytes) {
-    return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / 1024.0 / 1024.0, 0, 'f', 1);
-  };
-  connect(&m_coreProcess, &CoreProcess::clipboardPreparing, this, [this](const QString &peer) {
-    if (m_trayIcon == nullptr) {
-      return;
-    }
-    const auto message =
-        peer.isEmpty() ? tr("Preparing files to share...") : tr("Preparing files for %1...").arg(peer);
-    m_trayIcon->showMessage(tr("File clipboard"), message, QSystemTrayIcon::Information, 5000);
+  // The transfers are shown in one window with progress bars instead of a tray
+  // balloon per chunk: a 12 MB copy reports 192 chunks, and the queued
+  // balloons kept reporting progress minutes after the transfer had finished.
+  connect(&m_coreProcess, &CoreProcess::clipboardPreparing, this, [this](const QString &) {
+    m_clipboardProgress->showPreparing();
+  });
+  connect(&m_coreProcess, &CoreProcess::clipboardSending, this, [this](qint64 bytes, const QString &peer) {
+    m_clipboardProgress->startTransfer(QStringLiteral("sending"), bytes, peer);
+  });
+  connect(&m_coreProcess, &CoreProcess::clipboardReceiving, this, [this](qint64 bytes, const QString &peer) {
+    m_clipboardProgress->startTransfer(QStringLiteral("receiving"), bytes, peer);
   });
   connect(
-      &m_coreProcess, &CoreProcess::clipboardProgress, this,
-      [this, formatClipboardBytes](const QString &direction, qint64 sent, qint64 total, const QString &peer) {
-        if (m_trayIcon == nullptr || total <= 0) {
-          return;
-        }
-        const auto sending = direction == QStringLiteral("sending");
-        const auto percent = static_cast<int>(sent * 100 / total);
-        const auto title = sending ? tr("Sending files") : tr("Receiving files");
-        auto message = tr("%1 / %2 (%3%)").arg(formatClipboardBytes(sent), formatClipboardBytes(total)).arg(percent);
-        if (!peer.isEmpty()) {
-          message += QStringLiteral("\n") + (sending ? tr("To") : tr("From")) + QStringLiteral(" ") + peer;
-        }
-        m_trayIcon->showMessage(title, message, QSystemTrayIcon::Information, 3000);
-      }
+      &m_coreProcess, &CoreProcess::clipboardProgress, m_clipboardProgress, &ClipboardProgressDialog::updateTransfer
   );
+  connect(&m_coreProcess, &CoreProcess::clipboardSent, this, [this](const QString &peer) {
+    m_clipboardProgress->finishTransfer(QStringLiteral("sending"), peer);
+  });
+  connect(&m_coreProcess, &CoreProcess::clipboardReceived, this, [this](const QString &peer) {
+    m_clipboardProgress->finishTransfer(QStringLiteral("receiving"), peer);
+  });
+  connect(m_statusBar, &StatusBar::requestShowClipboardProgress, this, [this] {
+    m_clipboardProgress->showAgain();
+  });
   connect(&m_coreProcess, &CoreProcess::clipboardSent, m_statusBar, &StatusBar::showClipboardSent);
-  connect(&m_coreProcess, &CoreProcess::clipboardReceiving, m_statusBar, &StatusBar::showClipboardReceiving);
   connect(&m_coreProcess, &CoreProcess::clipboardReceived, m_statusBar, &StatusBar::showClipboardReceived);
   connect(&m_coreProcess, &CoreProcess::clipboardOverLimit, m_statusBar, &StatusBar::showClipboardOverLimit);
 

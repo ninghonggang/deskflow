@@ -1,0 +1,80 @@
+/*
+ * Deskflow -- mouse and keyboard sharing utility
+ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+ */
+
+#pragma once
+
+#include <QDialog>
+#include <QIcon>
+
+class QLabel;
+class QProgressBar;
+class QTimer;
+class QWidget;
+
+//! One small window that shows the file clipboard transfers of this computer.
+//!
+//! The core reports every 64 KiB chunk of a transfer. Turning each of those
+//! into a tray balloon queued minutes of stale progress after the transfer
+//! had already finished, so the dialog is shown once per transfer instead:
+//! it has a progress bar per direction, the user may hide it while it runs
+//! and bring it back from the status bar, and it closes itself five seconds
+//! after the last transfer completed.
+class ClipboardProgressDialog : public QDialog
+{
+  Q_OBJECT
+
+public:
+  explicit ClipboardProgressDialog(QWidget *parent = nullptr);
+
+  //! The local clipboard holds files that are still being read and packed.
+  void showPreparing();
+
+  //! A transfer between the two computers starts, advances or completes.
+  void startTransfer(const QString &direction, qint64 total, const QString &peer);
+  void updateTransfer(const QString &direction, qint64 sent, qint64 total, const QString &peer);
+  void finishTransfer(const QString &direction, const QString &peer);
+
+  //! Brings the window back after the user hid it.
+  void showAgain();
+
+protected:
+  void closeEvent(QCloseEvent *event) override;
+  void reject() override;
+
+private:
+  struct Row
+  {
+    QWidget *box = nullptr;
+    QLabel *title = nullptr;
+    QLabel *status = nullptr;
+    QProgressBar *bar = nullptr;
+    bool active = false;
+    bool preparing = false;
+    bool done = false;
+    qint64 total = 0;
+  };
+
+  QWidget *createRow(Row &row, const QIcon &icon);
+  Row &rowFor(const QString &direction);
+  bool isSending(const QString &direction) const;
+  void resetRow(Row &row);
+  void updateTitle(Row &row);
+  void showWindow();
+  void scheduleClose();
+  void finishTransferInternal(Row &row);
+
+  //! Transfers smaller than this are not worth a window (matches the core threshold).
+  static constexpr qint64 kMinVisibleBytes = 1024 * 1024;
+  //! Packing a small file list finishes well within this, so it stays silent.
+  static constexpr int kPrepareDelayMs = 300;
+  static constexpr int kCloseDelayMs = 5000;
+
+  Row m_sending;
+  Row m_receiving;
+  QString m_sendingPeer;
+  QString m_receivingPeer;
+  QTimer *m_prepareTimer = nullptr;
+  QTimer *m_closeTimer = nullptr;
+};

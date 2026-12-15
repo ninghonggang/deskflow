@@ -43,9 +43,11 @@ public:
 Q_SIGNALS:
   void requestShowMyFingerprints();
   void requestUpdateVersion();
+  void requestShowClipboardProgress();
 
 protected:
   void changeEvent(QEvent *e) override;
+  bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
   void updateText();

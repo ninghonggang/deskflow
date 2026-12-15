@@ -21,7 +21,6 @@ struct ProgressThrottle
 {
   QMutex mutex;
   QElapsedTimer timer;
-  int lastPercent = -1;
 };
 
 ProgressThrottle &progressThrottle()
@@ -51,24 +50,25 @@ void ipcSendConnectionState(deskflow::core::ConnectionState state)
 
 void ipcSendClipboardProgress(const QString &direction, qint64 sent, qint64 total, const QString &peer)
 {
-  // Only large transfers need a visible progress bubble; do not spam the GUI
+  // Only large transfers need a visible progress window; do not bother the GUI
   // for ordinary text/image clipboard updates.
   static constexpr qint64 kMinimumProgressBytes = 1024 * 1024;
+  // A transfer reports one chunk every 64 KiB, which is far more often than a
+  // progress bar can show. Ten updates per second is enough.
+  static constexpr qint64 kProgressIntervalMs = 100;
   if (total < kMinimumProgressBytes || sent < 0) {
     return;
   }
 
   const auto clamped = std::min(sent, total);
-  const auto percent = static_cast<int>(clamped * 100 / total);
 
   auto &throttle = progressThrottle();
   QMutexLocker lock(&throttle.mutex);
-  const bool force = percent == 0 || percent == 100 || throttle.lastPercent < 0;
-  if (!force && percent == throttle.lastPercent && throttle.timer.elapsed() < 500) {
+  const bool force = clamped >= total || !throttle.timer.isValid();
+  if (!force && throttle.timer.elapsed() < kProgressIntervalMs) {
     return;
   }
   throttle.timer.restart();
-  throttle.lastPercent = percent;
   lock.unlock();
 
   ipcSendToClient(

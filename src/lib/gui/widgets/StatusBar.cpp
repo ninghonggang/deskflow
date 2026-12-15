@@ -52,6 +52,11 @@ StatusBar::StatusBar(QWidget *parent)
     label->setScaledContents(true);
     insertPermanentWidget(index++, label);
   }
+  for (auto *label : {m_lblClipboardSending, m_lblClipboardReceiving}) {
+    // While a transfer runs the icons reopen the progress window after the user hid it.
+    label->installEventFilter(this);
+    label->setCursor(Qt::PointingHandCursor);
+  }
   for (auto *timer : {m_clipboardSendingTimer, m_clipboardReceivingTimer, m_clipboardOverLimitTimer})
     timer->setSingleShot(true);
   connect(m_clipboardSendingTimer, &QTimer::timeout, m_lblClipboardSending, &QLabel::show);
@@ -292,6 +297,16 @@ QString StatusBar::clipboardPeerName(const QString &peer)
 {
   // an empty peer is the server, which the client's core can't name
   return peer.isEmpty() ? Settings::value(Settings::Client::RemoteHost).toString() : peer;
+}
+
+bool StatusBar::eventFilter(QObject *obj, QEvent *event)
+{
+  if (event->type() == QEvent::MouseButtonRelease &&
+      (obj == m_lblClipboardSending || obj == m_lblClipboardReceiving)) {
+    Q_EMIT requestShowClipboardProgress();
+    return true;
+  }
+  return QStatusBar::eventFilter(obj, event);
 }
 
 void StatusBar::changeEvent(QEvent *e)

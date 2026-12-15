@@ -30,6 +30,7 @@ class QMenu;
 class QLocalServer;
 
 class DeskflowApplication;
+class ClipboardProgressDialog;
 class LogDock;
 class StatusBar;
 
@@ -185,6 +186,7 @@ private:
 
   LogDock *m_logDock;
   StatusBar *m_statusBar = nullptr;
+  ClipboardProgressDialog *m_clipboardProgress = nullptr;
 
   // Window Menu
   QMenu *m_menuFile = nullptr;
