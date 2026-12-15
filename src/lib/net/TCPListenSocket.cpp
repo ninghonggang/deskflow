@@ -102,21 +102,25 @@ std::unique_ptr<IDataSocket> TCPListenSocket::accept()
     socket = std::make_unique<TCPSocket>(m_events, m_socketMultiplexer, ARCH->acceptSocket(m_socket, nullptr));
     setListeningJob();
     return socket;
-  } catch (ArchNetworkException &) {
-    if (socket) {
-      setListeningJob();
-    }
+  } catch (const ArchNetworkException &) {
+    // the peer went away before its socket could be set up: keep listening
+    setListeningJob();
     return nullptr;
-  } catch (std::exception &ex) {
-    if (socket) {
-      setListeningJob();
-    }
-    throw ex;
+  } catch (const std::exception &ex) {
+    // One failed accept rejects one connection. It must not stop the listener:
+    // serviceListening() handed the socket back to us and only accept() can
+    // re-arm it, so every later client would wait forever.
+    LOG_ERR("failed to accept connection: %s", ex.what());
+    setListeningJob();
+    return nullptr;
   }
 }
 
 void TCPListenSocket::setListeningJob()
 {
+  if (m_socket == nullptr) {
+    return;
+  }
   m_socketMultiplexer->addSocket(
       this,
       new TSocketMultiplexerMethodJob<TCPListenSocket>(this, &TCPListenSocket::serviceListening, m_socket, true, false)

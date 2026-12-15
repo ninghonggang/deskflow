@@ -278,23 +278,24 @@ void TCPSocket::init()
   m_readable = false;
   m_writable = false;
 
+  // Both options only tune the connection: no delay keeps mouse motion
+  // responsive, keep-alive lets dead connections be detected. A platform that
+  // refuses them (some network filters make setsockopt fail on accepted
+  // sockets) must not cost us the connection itself.
   try {
     // turn off Nagle algorithm.  we send lots of very short messages
     // that should be sent without (much) delay.  for example, the
     // mouse motion messages are much less useful if they're delayed.
     ARCH->setNoDelayOnSocket(m_socket, true);
+  } catch (const ArchNetworkException &e) {
+    LOG_WARN("cannot disable Nagle algorithm: %s", e.what());
+  }
 
+  try {
     // turn on keep-alive to avoid dead connections from lingering indefinitely
     ARCH->setKeepAliveOnSocket(m_socket, true);
   } catch (const ArchNetworkException &e) {
-    try {
-      ARCH->closeSocket(m_socket);
-      m_socket = nullptr;
-    } catch (const ArchNetworkException &e) {
-      // ignore, there's not much we can do
-      LOG_WARN("error closing socket: %s", e.what());
-    }
-    throw SocketCreateException(e.what());
+    LOG_WARN("cannot enable keep-alive: %s", e.what());
   }
 }
 

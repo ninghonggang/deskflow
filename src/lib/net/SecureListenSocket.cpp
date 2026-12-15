@@ -49,18 +49,16 @@ std::unique_ptr<IDataSocket> SecureListenSocket::accept()
 
     return secureSocket;
   } catch (ArchNetworkException &) {
-    if (secureSocket) {
-      setListeningJob();
-    }
+    setListeningJob();
     return nullptr;
   } catch (std::exception &ex) {
-    // A single failed accept must not take the whole server down. The peer can
-    // disconnect while its handshake is still in flight, which makes the
-    // socket options fail; that only rejects this one connection.
+    // A single failed accept must not take the whole server down, and it must
+    // not stop the listener either: accept() is the only place that re-arms
+    // the listen job. The peer can disconnect while its socket is being set
+    // up, which makes the socket options fail; that only rejects this
+    // connection.
     LOG_ERR("failed to accept secure socket: %s", ex.what());
-    if (secureSocket) {
-      setListeningJob();
-    }
+    setListeningJob();
     return nullptr;
   }
 }
