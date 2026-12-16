@@ -187,4 +187,43 @@ void FileClipboardTests::sinkRejectsOversizedChunk()
   sink.abort();
 }
 
+void FileClipboardTests::cancelReasonTokens()
+{
+  using deskflow::fileclip::CancelReason;
+  for (auto reason : {CancelReason::User, CancelReason::Superseded, CancelReason::SourceFailed, CancelReason::VerifyFailed,
+                      CancelReason::Timeout}) {
+    const std::string token = deskflow::fileclip::cancelReasonToken(reason);
+    QVERIFY(!token.empty());
+    QCOMPARE(deskflow::fileclip::cancelReasonFromToken(token), reason);
+  }
+  QCOMPARE(deskflow::fileclip::cancelReasonFromToken("nonsense"), CancelReason::User);
+
+  const auto before = deskflow::fileclip::transferCancelSerial();
+  deskflow::fileclip::requestTransferCancel();
+  QVERIFY(deskflow::fileclip::transferCancelSerial() > before);
+}
+
+void FileClipboardTests::receiverTracksStall()
+{
+  QTemporaryDir dir;
+  const auto file = writeFile(dir.path(), "stall.txt", "hello");
+  const auto manifest = deskflow::fileclip::manifestFromPaths({file});
+  QVERIFY(manifest.has_value());
+
+  deskflow::fileclip::Receiver receiver;
+  QVERIFY(receiver.start(0, 7, *manifest));
+  QVERIFY(receiver.active());
+  // 30 s have not passed yet, but a zero-second limit is already exceeded.
+  QVERIFY(!receiver.stalledFor(deskflow::fileclip::kInactivityTimeoutSeconds));
+  QVERIFY(receiver.stalledFor(0));
+
+  deskflow::fileclip::Source source({file});
+  const auto chunk = source.next();
+  QVERIFY(chunk.has_value());
+  QVERIFY(receiver.onChunk(chunk->entryIndex, chunk->offset, chunk->data));
+  QVERIFY(receiver.stalledFor(0));
+  receiver.abort();
+  QVERIFY(!receiver.active());
+}
+
 QTEST_MAIN(FileClipboardTests)

@@ -20,6 +20,8 @@ private Q_SLOTS:
   void sinkRejectsOffsetMismatch();
   void sinkRejectsBadDigest();
   void sinkRejectsOversizedChunk();
+  void cancelReasonTokens();
+  void receiverTracksStall();
 
 private:
   Log m_log;
