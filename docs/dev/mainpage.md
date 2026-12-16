@@ -52,4 +52,4 @@ Note: In older versions of deskflow you may see the term `Screen` used in place 
 
 For more info, see our [Wiki](https://github.com/deskflow/deskflow/wiki).
 
-Check out our [Building guide](build.md) or our general @ref contributing_guide "Contributing section". We also have a detailed [Protocol Reference](protocol_reference.md).
+Check out our [Building guide](build.md) or our general @ref contributing_guide "Contributing section". We also have a detailed [Protocol Reference](protocol_reference.md) and the [Clipboard Lazy Transfer Design](clipboard_lazy_transfer.md) (paste-time clipboard transfer, proposed).

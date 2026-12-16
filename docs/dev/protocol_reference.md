@@ -146,9 +146,11 @@ This table lists all protocol messages in alphabetical order. For a typical sequ
 | [**CALV**](@ref kMsgCKeepAlive) | @ref kMsgCKeepAlive | Command | Both | Keep-alive | [MsgSize](#constraint-protocol-max-message-length), [KeepAlive](#constraint-keep-alive) | 1.3+ |
 | [**CBYE**](@ref kMsgCClose) | @ref kMsgCClose | Command | Server→Client | Close connection | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**CCLP**](@ref kMsgCClipboard) | @ref kMsgCClipboard | Command | Both | Clipboard ownership notification | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
+| [**CFET**] | - | Command (planned) | Both | Clipboard fetch request: read the pending clipboard offer now (sent when the user pastes) | [MsgSize](#constraint-protocol-max-message-length) | 1.9+ (planned) |
 | [**CIAK**](@ref kMsgCInfoAck) | @ref kMsgCInfoAck | Command | Server→Client | Acknowledge info message | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**CINN**](@ref kMsgCEnter) | @ref kMsgCEnter | Command | Server→Client | Enter computer | [MsgSize](#constraint-protocol-max-message-length), [ComputerEntrySync](#constraint-computer-entry-sync) | 1.0+ |
 | [**CNOP**](@ref kMsgCNoop) | @ref kMsgCNoop | Command | Both | No operation | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
+| [**COFR**] | - | Data (planned) | Both | File clipboard offer: descriptor only (relative paths, sizes, sha256), no payload | [MsgSize](#constraint-protocol-max-message-length) | 1.9+ (planned) |
 | [**COUT**](@ref kMsgCLeave) | @ref kMsgCLeave | Command | Server→Client | Leave computer | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**CROP**](@ref kMsgCResetOptions) | @ref kMsgCResetOptions | Command | Server→Client | Reset options to defaults | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**CSEC**](@ref kMsgCScreenSaver) | @ref kMsgCScreenSaver | Command | Server→Client | Screen saver control | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
@@ -175,6 +177,8 @@ This table lists all protocol messages in alphabetical order. For a typical sequ
 | [**EBSY**](@ref kMsgEBusy) | @ref kMsgEBusy | Error | Server→Client | Server busy | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**EICV**](@ref kMsgEIncompatible) | @ref kMsgEIncompatible | Error | Server→Client | Incompatible version | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**EUNK**](@ref kMsgEUnknown) | @ref kMsgEUnknown | Error | Server→Client | Unknown client | [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
+| [**FCHK**] | - | Data (planned) | Both | File clipboard chunk: id, seq, fileIndex, offset, data | [MsgSize](#constraint-protocol-max-message-length) | 1.9+ (planned) |
+| [**FCNL**] | - | Command (planned) | Both | File clipboard fetch cancelled / failed | [MsgSize](#constraint-protocol-max-message-length) | 1.9+ (planned) |
 | [**Hello**](@ref kMsgHello) | @ref kMsgHello | Handshake | Server→Client | Protocol identification | [HelloSize](#constraint-max-hello), [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**HelloArgs**](@ref kMsgHelloArgs) | @ref kMsgHelloArgs | Handshake | Internal | Hello message construction | [HelloSize](#constraint-max-hello), [MsgSize](#constraint-protocol-max-message-length) | 1.0+ |
 | [**HelloBack**](@ref kMsgHelloBack) | @ref kMsgHelloBack | Handshake | Client→Server | Client identification | [HelloSize](#constraint-max-hello), [MsgSize](#constraint-protocol-max-message-length), [HandshakeTimeout](#constraint-handshake-timeout) | 1.0+ |
@@ -292,6 +296,7 @@ A modifier (modifier mask) represents the state of modifier keys (like Shift, Co
 | **1.6** | Jan 2014 | Synergy | Clipboard streaming | 1.6+ |
 | **1.7** | Sep 2021 | Synergy | Secure input notifications | 1.7+ |
 | **1.8** | Nov 2021 | Synergy | Language synchronization | 1.8+ |
+| **1.9** | (planned) | Deskflow | Clipboard lazy transfer (offer / fetch on paste); see [Clipboard Lazy Transfer](clipboard_lazy_transfer.md) | 1.9+ |
 
 ### Version Migration Guide
 
@@ -493,6 +498,7 @@ For platform-specific implementation details, refer to:
   - Clipboard grab notifications
   - Data transfer (@ref kMsgDClipboard - text, images, HTML)
   - Streaming for large data (v1.6+)
+  - Lazy transfer on paste (v1.9 planned, see [Clipboard Lazy Transfer](clipboard_lazy_transfer.md))
 
 - **File Transfer** (v1.5+)
   - Drag-and-drop initiation

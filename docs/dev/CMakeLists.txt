@@ -27,6 +27,7 @@ if (DOXYGEN_FOUND)
     contributing.md
     build.md
     protocol_reference.md
+    clipboard_lazy_transfer.md
   )
 else()
   message(STATUS "Doxygen not found, skipping docs build")
