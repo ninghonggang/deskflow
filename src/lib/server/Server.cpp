@@ -1242,18 +1242,34 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     clipboard.m_clipboard.close();
   }
   clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
-  // A new grab supersedes any file offer or running transfer this clipboard had.
-  clipboard.m_fileOffer = FileOffer{};
-  clipboard.m_fileOfferSentTo = nullptr;
-  clipboard.m_fileOfferSentSeq = 0;
-  if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
+  const QString newOwner = QString::fromStdString(getName(grabber));
+  const bool ownerChanged = previousOwner != newOwner;
+  // A grab from a *different* computer supersedes offers/transfers. The client
+  // sends grab then COFR back-to-back for the same copy; a same-owner grab must
+  // not wipe the offer COFR is about to (or just did) install.
+  if (ownerChanged) {
+    clipboard.m_fileOffer = FileOffer{};
+    clipboard.m_fileOfferSentTo = nullptr;
+    clipboard.m_fileOfferSentSeq = 0;
+    if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
+      notifyClipboardFailed(previousOwner, "receiving", "superseded");
+    }
+    stopAllFileSenders("superseded");
+    if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
+      failPrimaryReceive();
+    }
+    if (m_primaryPromiseId == info->m_id) {
+      m_primaryPromiseId = 0;
+      m_primaryPromiseSeq = 0;
+      std::scoped_lock lock(m_primaryFetchMutex);
+      m_primaryFetch.reset();
+      m_primaryClient->clearFilePromise();
+    }
+  } else if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
     notifyClipboardFailed(previousOwner, "receiving", "superseded");
-  }
-  stopAllFileSenders("superseded");
-  if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
     failPrimaryReceive();
-  }
-  if (m_primaryPromiseId == info->m_id) {
+    stopAllFileSenders("superseded");
+  } else if (m_primaryPromiseId == info->m_id && m_primaryPromiseSeq != info->m_sequenceNumber) {
     m_primaryPromiseId = 0;
     m_primaryPromiseSeq = 0;
     std::scoped_lock lock(m_primaryFetchMutex);
