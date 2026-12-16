@@ -110,44 +110,60 @@ HANDLE makeComputerDropFiles(const std::vector<std::string> &paths)
 // A delayed CF_HDROP is materialised by whoever reads the clipboard, and
 // clipboard helpers (Windows clipboard history, screenshot and clipboard
 // managers) read every new clipboard right away. Only hand out the files when
-// the user actually asked for a paste, i.e. a key or mouse button went down
-// moments ago (Ctrl+V, Shift+Insert, the Paste entry of a context menu).
+// the user actually asked for a paste, i.e. Ctrl+V / Shift+Insert is held or a
+// mouse click happened moments ago (Paste entry of a context menu).
+//
+// Detection must stay off the input path: low-level WH_MOUSE_LL hooks on the
+// core event thread stall every mouse move behind the hook callback and make
+// the pointer crawl. A short polling thread on GetAsyncKeyState costs nothing
+// and never delays input.
 std::atomic<uint64_t> s_lastPasteGestureTick{0};
-HHOOK s_pasteKeyboardHook = nullptr;
-HHOOK s_pasteMouseHook = nullptr;
-constexpr uint64_t kPasteGestureWindowMs = 1000;
+std::atomic<bool> s_pasteWatchStop{false};
+std::thread s_pasteWatchThread;
+constexpr uint64_t kPasteGestureWindowMs = 800;
 
-void notePasteGesture()
+bool pasteModifierDown()
 {
-  s_lastPasteGestureTick.store(GetTickCount64());
+  return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+         (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 }
 
-LRESULT CALLBACK pasteKeyboardLLProc(int code, WPARAM wParam, LPARAM lParam)
+bool pasteKeyDown()
 {
-  if (code >= 0 && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
-    notePasteGesture();
-  }
-  return CallNextHookEx(s_pasteKeyboardHook, code, wParam, lParam);
+  return (GetAsyncKeyState('V') & 0x8000) != 0 || (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
 }
 
-LRESULT CALLBACK pasteMouseLLProc(int code, WPARAM wParam, LPARAM lParam)
+bool pasteClickDown()
 {
-  if (code >= 0) {
-    switch (wParam) {
-    case WM_LBUTTONDOWN:
-    case WM_RBUTTONDOWN:
-    case WM_MBUTTONDOWN:
-    case WM_XBUTTONDOWN:
-      notePasteGesture();
-      break;
-    default:
-      break;
+  return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+         (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0 ||
+         (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0;
+}
+
+void watchPasteInput()
+{
+  bool wasClick = pasteClickDown();
+  while (!s_pasteWatchStop.load()) {
+    const bool click = pasteClickDown();
+    if (click && !wasClick) {
+      s_lastPasteGestureTick.store(GetTickCount64());
     }
+    wasClick = click;
+    if (pasteModifierDown() && pasteKeyDown()) {
+      s_lastPasteGestureTick.store(GetTickCount64());
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  return CallNextHookEx(s_pasteMouseHook, code, wParam, lParam);
 }
 
 } // namespace
+
+// Recorded by the relayed input path too, so a paste that is injected and
+// released faster than the poller samples still counts.
+void MSWindowsComputer::noteFilePasteGesture()
+{
+  s_lastPasteGestureTick.store(GetTickCount64());
+}
 
 //
 // MSWindowsComputer
@@ -225,7 +241,7 @@ MSWindowsComputer::~MSWindowsComputer()
   m_filePromiseActive = false;
   m_filePromiseRendering = false;
   m_filePromiseFetch = nullptr;
-  uninstallPasteInputHooks();
+  stopPasteGestureWatch();
   if (m_isEnabled) {
     disable();
   }
@@ -414,7 +430,7 @@ bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
   m_filePromiseActive = false;
   m_filePromiseRendering = false;
   m_filePromiseFetch = nullptr;
-  uninstallPasteInputHooks();
+  stopPasteGestureWatch();
 
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
@@ -577,7 +593,7 @@ bool MSWindowsComputer::setFilePromise(const std::vector<std::string> &itemNames
   m_clipboardFilePaths.clear();
   // Only gestures made after the offer arrived count as a paste.
   s_lastPasteGestureTick.store(0);
-  installPasteInputHooks();
+  startPasteGestureWatch();
   return available;
 }
 
@@ -586,29 +602,23 @@ void MSWindowsComputer::clearFilePromise()
   m_filePromiseActive = false;
   m_filePromiseRendering = false;
   m_filePromiseFetch = nullptr;
-  uninstallPasteInputHooks();
+  stopPasteGestureWatch();
 }
 
-void MSWindowsComputer::installPasteInputHooks()
+void MSWindowsComputer::startPasteGestureWatch()
 {
-  if (s_pasteKeyboardHook == nullptr) {
-    s_pasteKeyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, pasteKeyboardLLProc, GetModuleHandle(nullptr), 0);
+  if (s_pasteWatchThread.joinable()) {
+    return;
   }
-  if (s_pasteMouseHook == nullptr) {
-    s_pasteMouseHook = SetWindowsHookEx(WH_MOUSE_LL, pasteMouseLLProc, GetModuleHandle(nullptr), 0);
-  }
-  LOG_DEBUG("file promise: paste input hooks kb=%p mouse=%p", s_pasteKeyboardHook, s_pasteMouseHook);
+  s_pasteWatchStop.store(false);
+  s_pasteWatchThread = std::thread(watchPasteInput);
 }
 
-void MSWindowsComputer::uninstallPasteInputHooks()
+void MSWindowsComputer::stopPasteGestureWatch()
 {
-  if (s_pasteKeyboardHook != nullptr) {
-    UnhookWindowsHookEx(s_pasteKeyboardHook);
-    s_pasteKeyboardHook = nullptr;
-  }
-  if (s_pasteMouseHook != nullptr) {
-    UnhookWindowsHookEx(s_pasteMouseHook);
-    s_pasteMouseHook = nullptr;
+  if (s_pasteWatchThread.joinable()) {
+    s_pasteWatchStop.store(true);
+    s_pasteWatchThread.join();
   }
   s_lastPasteGestureTick.store(0);
 }
@@ -620,7 +630,7 @@ bool MSWindowsComputer::pasteGesturePending() const
     return true;
   }
   // Ctrl+V or Shift+Insert is still held while the target app reads the clipboard.
-  return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+  return pasteModifierDown() && pasteKeyDown();
 }
 
 void MSWindowsComputer::onRenderFormat(UINT format)
@@ -658,7 +668,7 @@ void MSWindowsComputer::onRenderFormat(UINT format)
   }
   m_filePromiseActive = false;
   m_filePromiseFetch = nullptr;
-  uninstallPasteInputHooks();
+  stopPasteGestureWatch();
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1187,7 +1197,7 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
     m_filePromiseActive = false;
     m_filePromiseRendering = false;
     m_filePromiseFetch = nullptr;
-    uninstallPasteInputHooks();
+    stopPasteGestureWatch();
     *result = 0;
     return true;
 
@@ -1613,7 +1623,7 @@ void MSWindowsComputer::onClipboardChange()
     m_filePromiseActive = false;
     m_filePromiseRendering = false;
     m_filePromiseFetch = nullptr;
-    uninstallPasteInputHooks();
+    stopPasteGestureWatch();
     if (m_ownClipboard) {
       LOG_DEBUG("clipboard changed: lost ownership");
     } else {

@@ -55,6 +55,9 @@ public:
   */
   static HINSTANCE getWindowInstance();
 
+  //! Record that the user just made a paste gesture (key or mouse press)
+  static void noteFilePasteGesture();
+
   //@}
 
   // IComputer overrides
@@ -327,8 +330,8 @@ private:
   bool m_filePromiseRendering = false;
   FilePromiseFetch m_filePromiseFetch;
   void onRenderFormat(UINT format);
-  void installPasteInputHooks();
-  void uninstallPasteInputHooks();
+  void startPasteGestureWatch();
+  void stopPasteGestureWatch();
   bool pasteGesturePending() const;
 
   // one desk per desktop and a cond var to communicate with it
