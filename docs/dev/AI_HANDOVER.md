@@ -1,0 +1,130 @@
+# AI 开发交接文档（2026-12-16）
+
+> 面向接手本项目（Deskflow fork：Mac server ↔ Windows client）的 AI 开发助手（Cursor）。
+> 设计细节与验收清单的权威来源是 `docs/dev/clipboard_lazy_transfer.md`；本文件是当前状态、踩坑记录与操作手册。
+
+## 1. 一页速览
+
+| 项 | 内容 |
+|---|---|
+| 仓库（本机开发目录） | `/Volumes/NhgWork/01-work/99-我的资料/MyProgram/001-Deskflow/deskflow-src` |
+| 远端 / 分支 | `ninghonggang/deskflow` → `feature/clipboard-images`（已 push） |
+| 当前 HEAD | `0c86937bd`（docs）；功能代码最新 `71a540d51` |
+| 构建目录（Mac） | 同上仓库下 `build-clipboard/`（CMake + Ninja） |
+| Mac 运行程序 | `/Applications/Deskflow-TIS.app`（由 `build-clipboard/bin/Deskflow.app` 覆盖而来） |
+| Windows 运行程序 | `C:\Program Files\Deskflow\deskflow-core.exe` / `deskflow.exe`（CI 产物解压替换） |
+| 设备 | Mac（server）`192.168.0.53`：24800 端口，screen 名 `NhgMacBook`；Windows（client）`192.168.0.51`：screen 名 `DESKTOP-0J9OKKC` |
+| Mac 配置 | `~/Library/Deskflow/Deskflow.conf`、`~/Library/Deskflow/deskflow-server.conf` |
+| 设计文档 | `docs/dev/clipboard_lazy_transfer.md`（§10.1 进度、§10.2 M4 细节、§10.3 Windows 门控、§11 风险、§12 M0 实测） |
+| 协议参考 | `docs/dev/protocol_reference.md`（新增 1.9 消息） |
+
+目标需求（已确认，2026-12-16）：
+
+1. **剪贴板文件传输改为"粘贴时才传输"**：在 A 机复制文件只发文件描述符元数据，不发送文件内容；鼠标移到 B 机不传输；只在 B 机用户真正执行粘贴（`Ctrl+V` / `⌘V` / Shift+Insert / 右键菜单 Paste）时才发起传输。
+2. **文本、图片保持原有 eager 同步，不弹窗**。
+3. **弹窗必须真实反映传输**：只有真的发生文件传输才显示进度、完成后关闭；失败时弹窗红色 + 状态栏提示（不自动关），可点取消。
+4. 失败/超时/取消要收敛，不挂起、不泄漏。
+
+## 2. 协议与核心实现（本分支新增）
+
+- **协议 1.9 `deskflow::fileclip`**：`COFR`（offer，`filedrag::Manifest` 描述符）、`CFET`（fetch 请求）、`FCHK`（64 KiB 分块）、`FFIN`（32 字节 SHA-256 校验）、`FCNL`（cancel，`User/Superseded/SourceFailed/VerifyFailed/Timeout`）。常量登记在 `src/lib/deskflow/ProtocolTypes.{h,cpp}`，消息常量 `kMsgC*`。
+- **核心状态机**：`src/lib/deskflow/FileClipboard.{h,cpp}`：`Source`（按需读文件、分块、逐文件 SHA-256）、`Sink`（`.part` 写入、偏移/大小/摘要校验、改名、`complete()/stagedItems()/abort()/keep()`）、`Receiver`/`Sender`（含 30 s 无活动超时 `kInactivityTimeoutSeconds`、`stalledFor()`、一次性超时定时器、`CancelReason` 令牌）、`requestTransferCancel()` 原子计数。
+- **懒模式开关**：`fileclip::setLazyFileClipboard(bool)` / `lazyFileClipboard()`。Client 端在 `setupComputer(minor>=9)` 打开，`cleanupComputer` 关闭；Server 端在 `updateLazyFileClipboard()`（add/removeClient）中仅当**所有**对端支持 1.9 时才在 primary 启用。`IClipboard::copy` 懒模式跳过 `FileList`；OSX/MSWindows 的 `get(FileList)` 在懒模式返回空。
+- **Mac（Server，文件源）**：`src/lib/platform/OSXComputer.mm/.h` 用 `NSPasteboardItemDataProvider`（`DeskflowFilePromiseItem`）+ `setFilePromise/clearFilePromise`；仅当读取方真正请求 `public.file-url` 时回调（系统不会主动取数）。`OSXClipboard.cpp`/`IClipboard.cpp` 懒模式适配。
+- **Windows（Client，文件目标端）**：
+  - 延迟 `CF_HDROP`：`SetClipboardData(CF_HDROP, NULL)` + `WM_RENDERALLFORMATS`；`MSWindowsComputer::onRenderFormat(CF_HDROP)` 同步拉取后 `SetClipboardData(真实 DROPFILES)`（`makeComputerDropFiles`）。
+  - **粘贴手势门控**（见 §4，当前为无钩子轮询方案）：只放行真实粘贴。
+  - 后台读取剪贴板文件路径（`m_readingPaths`/`m_clipboardFilePaths`、`m_clipboardReader` 线程）以支持"只复制文件"场景。
+  - 相关文件：`src/lib/platform/MSWindowsComputer.{h,cpp}`、`MSWindowsDesks.cpp`（中继输入注入点：`fakeKeyEvent`/`fakeMouseButton`）、`MSWindowsClipboard.{h,cpp}`。
+- **Server 编排**：`src/lib/server/Server.{h,cpp}`：`FileOffer` / `FileFetchState`、`m_primaryReceiver` / `m_primaryFetch` / `m_primaryPromiseId|Seq` / `m_fileSenders`、`m_receiveWatchdogTimer`（1 s `checkPrimaryReceiveTimeout`）、`handlePrimaryFileOffer`、`syncClipboards`、`installPrimaryFilePromise`、`handleFileFetchRequest`、`onFileClipboardOffer/Fetch/Chunk/Finish/Cancel`、`failPrimaryReceive`、`resetFileOffer`、`stopFileSender(s)`、`cleanupFileClipboardForClient`、`notifyClipboardFailed`、`updateLazyFileClipboard()`；所有失败路径都推 IPC `clipboardFailed`。ClientProxy 1.9：`ClientProxy1_9.*`、`BaseClientProxy`、`PrimaryClient.*`、`ProtocolTypes`、`EventTypes`（`ServerFileFetchRequest`）。
+- **Client 编排**：`src/lib/client/ServerProxy1_9.{h,cpp}`：offer 状态、`ReceiveState`（`started/done/failed/staged`+mutex）、`fetchFilePathsFor` 阻塞轮询（Windows 泵事件、macOS sleep 5ms；30 s 无进展发 `FCNL Timeout`）、`recvFileOfferFromServer/Fetch/Chunk/Finish/Cancel`、`stopSender/resetReceive`；失败发 `clipboardFailed`。`src/lib/client/Client.{h,cpp}`：`setupComputer` 按 minor>=9 置 `m_serverFileClipboard` 与懒开关；`sendClipboard` 懒分支（`getClipboardFilePaths` → `manifestFromPaths` → `onFileOffer`）；`getClipboardFilePaths/setFilePromise/clearFilePromise`；`m_fileOfferPaths/Descriptor/Seq`。
+- **IPC / GUI**：
+  - `CoreIpc`：新增进度消息、`clipboardFailed = peer,direction,reason`（`source_unavailable/verify_failed/timeout/disconnected/superseded/cancelled/failed`）、`clipboardPreparingCancelled`、`clipboardCancel`（GUI→core，触发 `fileclip::requestTransferCancel()`）、`clipboardProgress` 等。
+  - `src/lib/gui/ipc/CoreIpcClient.*`：`sendCancelClipboardTransfer()`；`src/lib/deskflow/ipc/CoreIpcServer.*` 处理 `clipboardCancel`；`src/lib/gui/core/CoreProcess.{h,cpp}`：信号 `clipboardFailed(peer,direction,reason)` 与 `cancelClipboardTransfer()`。
+  - `src/lib/gui/widgets/ClipboardProgressDialog.{h,cpp}`：进度弹窗（`showFailure(direction,reason)` 红色不自动关、`Cancel` 按钮、`setCancelHandler`、`resetRow`；preparing 以 300 ms pending 防闪，20 s 安全超时 `m_prepareTimeout`、`cancelPreparing()`）。
+  - `src/lib/gui/widgets/StatusBar.{h,cpp}`：`showClipboardFailed`（警告图标+文字，30 s 消失）。
+  - `src/lib/gui/MainWindow.cpp`：接 `clipboardFailed` → 弹窗/状态栏，弹窗 Cancel → `cancelClipboardTransfer`。
+- **单元测试**：`src/unittests/deskflow/FileClipboardTests.*`（含 `cancelReasonTokens`、`receiverTracksStall`）、`FileClipTests.*`、`ClipboardChunksTests.*`、`ClipboardTests.*`、`src/unittests/client/ServerProxyTests.*`、`src/unittests/platform/OSXClipboardTests.*`、`MSWindowsClipboardTests`（Windows CI；CMake 已补 link `io`）。
+
+## 3. 需求演进 / 已解决的关键问题（按时间）
+
+1. **preparing 卡片永久挂起**（commit `1d88ed971`）：离开 primary 再进入时剪贴板重打包但数据未变化 → 不发进度结束消息。修复：新增 IPC `clipboardPreparingCancelled`（Server `onClipboardChanged` 的 getClipboard=false/over-limit/unchanged 分支、Client `sendClipboard` 的 empty/over-limit/unchanged 分支、`MSWindowsComputer::onClipboardRead` 的 owned/seq-changed 分支发送）；GUI 收到后 `cancelPreparing()`；`showPreparing` 改 pending 300 ms + 20 s 超时。**遗留**：每次离开 primary 仍会重打包文件（未改，成本 ~100–150 ms），需要时可优化。
+2. **"复制 ≠ 粘贴"**（commit `67fb8931a`）：早先 Client 复制即 `sendClipboard()` / 离开即发送；现改为只登记 `m_ownClipboard`，发送统一走 `leave()` 循环（后被 M3 懒模式取代为粘贴时传）。
+3. **A4：鼠标刚移到 Windows 就自动传输**：Windows 上 `SetClipboardData(CF_HDROP,NULL)` 注册延迟呈现后 ~15 ms，系统剪贴板历史（`cbdhsvc`）/ Snipaste 等就会 `GetClipboardData(CF_HDROP)` → `WM_RENDERFORMAT`。实测确认：**拒绝渲染时延迟格式仍可用**（`IsClipboardFormatAvailable` 为 true，下次读取仍会再发 `WM_RENDERFORMAT`）。因此可以安全拒绝非粘贴读取。→ 引入粘贴手势门控。
+4. **门控第一版（commit `8cfffcfed`）实测失败**（2026-12-16 14:05 用户反馈：**Mac 复制后到 Windows 粘贴无反应 + 鼠标严重卡顿**）：
+   - 原因：`WH_KEYBOARD_LL` + `WH_MOUSE_LL` 低级钩子装在 core **主事件线程**（Deskflow 的既有 LL 钩子是在带 `GetMessage` 消息循环的 desk 线程上使用的，见 `MSWindowsDesks.cpp:660+` / `MSWindowsHook::install()` 里的 `g_hookThread`）；主事件线程不泵钩子消息 → 每次鼠标移动都要等钩子超时 → 鼠标卡顿；同时钩子回调不触发、`s_lastPasteGestureTick` 恒 0，`onRenderFormat` 全部被拒（Windows 日志每条 `WM_RENDERFORMAT` 都是 `render request without a paste, keeping the offer`；Mac 端 14:08:47 发了 1 个 23.7 MB 的 offer 但从未收到 `CFET`）。
+   - **现方案（commit `71a540d51`，已部署）**：彻底删除 LL 钩子。
+     - `setFilePromise` 启动 5 ms 轮询线程 `watchPasteInput()`（`std::thread`）：`GetAsyncKeyState` 采样修饰键（Ctrl/Shift/Alt）+ `V`/`Insert` 同时按住，或任一鼠标键出现"按下沿"（右键菜单 Paste 的点击）→ `s_lastPasteGestureTick = GetTickCount64()`；安装时清零。窗口 `kPasteGestureWindowMs = 800`。
+     - 中继注入路径 `MSWindowsDesks::fakeKeyEvent`（`(flags & KEYEVENTF_KEYUP)==0 && (VK=='V'||VK_INSERT)` 且修饰键在）与 `fakeMouseButton`（`press`）直接 `MSWindowsComputer::noteFilePasteGesture()`，避免注入太快轮询漏采。
+     - `onRenderFormat(CF_HDROP)`：`pasteGesturePending()` 为假（最近 800 ms 无手势，且当前未按住 修饰键+V/Insert）→ 直接 return，不打日志外动作；为真才走 `m_filePromiseFetch(-1)` 拉取 → SetClipboardData。`m_filePromiseRendering` 重入保护。
+     - 轮询线程在渲染完成、`clearFilePromise`、`onClipboardChange` 失去所有权、`WM_DESTROYCLIPBOARD`、`setClipboard`、析构时停止并 join。
+     - 文档 `0c86937bd` 更新了 `docs/dev/clipboard_lazy_transfer.md` §10.3 与 §11 风险 4。
+   - **A3（Windows→Mac 在 Mac ⌘V 没进度条/完成提示）**：实测传输本已成功（`received 1 file(s), 12560552 bytes`），根因是当时手工重启了 core（新 PID）但 GUI 还是旧的，IPC 断开导致没有任何界面提示。重启 GUI（新进程）并确认 `core ipc server got new connection` 后解决。**教训/契约：手动重启 core 必须同时重启 GUI，否则无界面提示。**
+5. **取消/失败/超时（M4，`831a2c567` 等）**：`kInactivityTimeoutSeconds=30`；Sender 定时器超时发 `FCNL Timeout`；Source 异常发 `SourceFailed`；Receiver `stalledFor(30)`；Server 1 s 看门狗；Client `fetchFilePathsFor` 30 s 无进展发 `FCNL Timeout`；失败 → IPC `clipboardFailed` → 弹窗红 + 状态栏 + 可取消。
+6. **M3 懒模式一致性与 Windows 后台读文件路径修复**（`04521d305`/`3b9d6cc2d`）：非文件剪贴板恢复 eager；`MSWindowsClipboardTests` 补 link `io`（`d25d3394f`）；`MSWindowsComputer` 后台读剪贴板路径修死锁/卡顿，支撑纯文件/混合复制。
+
+## 4. 当前部署状态（2026-12-16 14:31）
+
+- **Mac**：`/Applications/Deskflow-TIS.app`，core server PID **42914**（日志 `/tmp/core-m4.log`，监听 24800，已连 `192.168.0.51:14094`），GUI PID **69576**（日志 `/tmp/gui-m4.log`）。Mac 二进制上次重编译是在 Windows-only 改动之前（功能等价于 `edda7af78`/`8cfffcfed` 的 Mac 侧，之后的 `71a540d51` 与 `0c86937bd` 只动 Windows 代码与文档）。
+- **Windows**：CI run `49733612449`（head `71a540d51`，artifact `16969498680`）→ `deploy-final.ps1` → `DEPLOY_OK`：core `125007568121ab3e2ba44d31fd3bbc76d46d1d6a7a5741d6161ff925036212ba`（PID 19904）、GUI `9f0c571695b9b7d09da7871894345f4152e869a14a6dede3b7c343fca9eb2f76`（PID 22128），14:30:56 已重连 `192.168.0.53:24800`。日志 `C:\Users\nhg\core-interactive.log`。
+- **待用户实测**：A4（Mac 复制→鼠标移到 Windows，不按键应无弹窗且鼠标不卡）→ A5（Windows Ctrl+V 应出文件 + 进度弹窗→完成关闭）→ A3（Windows 复制→Mac ⌘V 弹进度+完成）；及 A1/A2/A6 回归。
+
+## 5. 构建 / 测试 / 部署手册
+
+### 5.1 Mac 本地构建
+
+```bash
+cd "/Volumes/NhgWork/01-work/99-我的资料/MyProgram/001-Deskflow/deskflow-src"
+ninja -C build-clipboard deskflow deskflow-core
+ninja -C build-clipboard codesign-dev     # 必须！未签名的 core 会被 macOS 防火墙静默丢包
+codesign -dvvv build-clipboard/bin/Deskflow.app/Contents/MacOS/deskflow-core 2>&1 | grep Authority
+# 确认 Authority=Deskflow Local Dev
+ditto build-clipboard/bin/Deskflow.app /Applications/Deskflow-TIS.app   # 覆盖前按需备份
+```
+
+- 单元测试（在 `build-clipboard` 对应目录下直接运行）：
+  `./build-clipboard/src/unittests/deskflow/FileClipboardTests`、`ClipboardTests`、`FileClipTests`、`ClipboardChunksTests`、`./build-clipboard/src/unittests/client/ServerProxyTests`、`./build-clipboard/src/unittests/platform/OSXClipboardTests`。
+- 重启运行（**core 与 GUI 必须一起重启**，否则 IPC 断连无界面提示）：
+  - core：`/Applications/Deskflow-TIS.app/Contents/MacOS/deskflow-core server`（输出/DEBUG 级别日志到 `/tmp/core-m4.log` 或新文件；配置在 `~/Library/Deskflow/`）
+  - GUI：`/Applications/Deskflow-TIS.app/Contents/MacOS/Deskflow`（日志 `/tmp/gui-m4.log`）
+  - 确认 GUI 连上 core：`grep "core ipc server got new connection" /tmp/gui-m4.log /tmp/core-m4.log` 等；确认 `lsof -nP -iTCP:24800` 有 Mac 与 192.168.0.51 的 ESTABLISHED。
+- 注意：工作区里的 6 个 `translations/deskflow_*.ts` 常被 lupdate 改动（非本任务），**不要提交**。
+
+### 5.2 Windows 构建与部署（本机已有链路）
+
+1. 把改动 push 到 `ninghonggang/deskflow` 的 `feature/clipboard-images` 分支（注意 `ninja ...` 若触发 lupdate 会改翻译文件，`git add` 只加源码文件）。
+2. 触发 CI：`gh workflow run "Build Windows (clipboard images)" --repo ninghonggang/deskflow --ref feature/clipboard-images`
+   - 看进度：`gh run list --repo ninghonggang/deskflow --workflow "Build Windows (clipboard images)" --branch feature/clipboard-images --limit 3`
+   - 取 artifact：`gh api repos/ninghonggang/deskflow/actions/runs/<run_id>/artifacts --jq '.artifacts[] | "\(.id) \(.name) \(.size_in_bytes)"'`
+3. 下载 artifact：本机有分片下载脚本 `/tmp/dl_artifact.sh <artifact_id> <size_in_bytes> <out_zip>`（若 `/tmp` 被清，可用 `gh run download <run_id> -R ninghonggang/deskflow -n <artifact_name> -D <dir>`）；产物应为约 31 MB 的 zip。
+4. 上传到 Windows：`sshpass -p 'nhg211981' scp -o StrictHostKeyChecking=no <zip> nhg@192.168.0.51:C:/Users/nhg/deskflow-final.zip`
+   （需要 `PATH="$HOME/.local/bin:$PATH"` 给 sshpass/sshpass 在 `/usr/local/bin` 已在 PATH；ssh 登录 key 若失效用此密码）。
+5. 部署脚本：`/Users/ninghonggang/WorkBuddy/2026-08-31-16-39-26/deploy-final.ps1`（本机工作区里还有 80+ 个历史排查脚本 `probe-*.ps1`/`deploy-*.ps1`，按需参考）。执行：
+   `sshpass -p 'nhg211981' ssh -o StrictHostKeyChecking=no nhg@192.168.0.51 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\nhg\deploy-final.ps1'`（若远端没有脚本先 scp 过去），然后读 `C:\Users\nhg\deploy-final.out` 确认 `DEPLOY_OK` 和 `CONNECTED`。脚本行为：停计划任务 `deskflowcore`/`deskflowgui` 与进程 → 备份 core 日志 → 解压替换 `C:\Program Files\Deskflow\{deskflow-core.exe,deskflow.exe}` → 启动两个计划任务 → 打印进程 PID/哈希与 24800 连接。
+6. 现场排查：`sshpass ... ssh nhg@192.168.0.51 'powershell -NoProfile -Command "Get-Content C:\Users\nhg\core-interactive.log -Tail 60"'`；本机看 `/tmp/core-m4.log`、`/tmp/gui-m4.log`。
+
+### 5.3 排查命令速查
+
+- Mac 侧 offer 发出（`file clip: primary offered ...`）、收到取文件请求（`file fetch`/`CFET`）、chunk、完成（`file clip: ...`）。
+- Windows 侧：`file promise: registered delayed CF_HDROP`、`WM_RENDERFORMAT format=15`、`render request without a paste, keeping the offer`（被门控拒）、`file promise: rendered N file(s), SetClipboardData=...`（放行成功）。
+
+## 6. 接手要点 / 下一步
+
+1. **先复测 §4 的 A4→A5→A3**。若 Windows 粘贴仍失败：
+   - 看 `core-interactive.log` 是否有 `WM_RENDERFORMAT ... render request without a paste`（说明手势未被识别——检查是否装了旧二进制 `8cfffcfed`，旧版会打 `paste input hooks` 且鼠标卡）；
+   - 若无任何 `WM_RENDERFORMAT`，看目标应用是否根本没请求 CF_HDROP（用 `IsClipboardFormatAvailable`/简单程序验证）；
+   - 若出现 `rendered N file(s)` 而 Mac 没收到 `CFET`，查网络/协议版本协商（`minor>=9`）与 `ServerProxy1_9::fetchFilePathsFor` 日志。
+2. **仍未做的可选项**：
+   - 懒模式/粘贴等待期间 core 主线程同步阻塞（`m_filePromiseFetch(-1)` 内 `fetchFilePathsFor` 轮询）大文件时可能让整机输入/弹窗响应变慢；设计文档 §11.3 已记录固有代价，若要彻底解耦需异步渲染＋占位文件等较大改造（当前未做）。
+   - Windows 门控仍有 800 ms 误触发窗口：后台工具若恰在用户按 V/点击后 800 ms 内读剪贴板会被当成粘贴（概率低，见 §11.4）。可考虑更精确的来源/进程判断。
+   - Linux 端未实现（当前仅 Mac server + Windows client 验证）。
+   - `docs/dev/clipboard_lazy_transfer.md` §10 状态行里若有"进行中"残留措辞可顺手核对；§10.3 已更新为新方案。
+   - 可以回归 `MSWindowsClipboardTests`（Windows CI 里跑）与其余单测。
+3. **不要做的事**：不要提交 `translations/*.ts`；不要单独只重启 core 而不重启 GUI；不要用 `ln -sfn` 等方式绕过签名步骤；Windows 端不要再用低级输入钩子（见 §4）。
+
+## 7. 历史提交索引（本分支）
+
+- `566779bca` 设计稿；`d33636276` M1 协议与状态机；`e4c288c86` M2 非文件恢复 eager；`04521d305` M3 跨平台接线；`d25d3394f` Windows 测试 link `io`；`3b9d6cc2d` 懒模式一致性与后台读路径修复。
+- `831a2c567` M4 失败/取消/超时；`d8431d569` 单测；`683a2c2dd` 文档。
+- `1d88ed971` preparing 取消；`b06685d51` 仅文件传输显示进度卡片；`67fb8931a` 客户端离开时发送（历史，后由懒模式取代）。
+- `8cfffcfed` 第一版 Windows 粘贴手势门控（LL 钩子，**已废弃**，由 `71a540d51` 取代）；`edda7af78` 文档；`71a540d51` 无钩子手势方案（当前）；`0c86937bd` 文档更新。
