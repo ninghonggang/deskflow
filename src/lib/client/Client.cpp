@@ -244,7 +244,8 @@ bool Client::leave()
   m_computer->leave();
 
   if (m_enableClipboard) {
-    // a copy is sent when it's made, and reading a large clipboard again here would block input
+    // send the clipboard taken on this computer only now that the pointer is
+    // leaving for another computer; copying alone never starts a transfer
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
       if (m_ownClipboard[id] && !m_sentClipboard[id]) {
         sendClipboard(id);
@@ -686,8 +687,10 @@ void Client::handleClipboardGrabbed(const Event &event)
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // send now rather than on leave, so a wayland server gets it while it's still allowed to offer it locally
-  sendClipboard(info->m_id);
+  // Only claim ownership now. The data is sent when the pointer leaves this
+  // computer (see leave()), so copying alone never transfers anything and the
+  // transfer - and its progress notice - starts only when the clipboard is
+  // actually taken to another computer.
 }
 
 void Client::handleHello()
