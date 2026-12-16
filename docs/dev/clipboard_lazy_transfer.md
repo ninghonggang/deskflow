@@ -310,10 +310,11 @@ stateDiagram-v2
 - 实测（2026-12-16 A4）：客户端刚执行 `SetClipboardData(CF_HDROP, NULL)` 注册延迟呈现，15 ms 后就有后台程序（Snipaste / 系统剪贴板历史 cbdhsvc）调用 `GetClipboardData(CF_HDROP)`，触发 `WM_RENDERFORMAT`，导致鼠标还没过去按粘贴就开始整份传输。
 - 语义实测：`WM_RENDERFORMAT` 处理中不调用 `SetClipboardData` 时，延迟格式**仍保持可用**（`IsClipboardFormatAvailable` 为真），下一次读取会再次收到 `WM_RENDERFORMAT`。因此可以安全拒绝后台读取。
 - 实现（`MSWindowsComputer`）：
-  - `setFilePromise` 时装临时低级钩子 `WH_KEYBOARD_LL` + `WH_MOUSE_LL`，记录最近一次物理按键按下（`WM_KEYDOWN`/`WM_SYSKEYDOWN`）或鼠标键按下（左/右/中/X）的时刻 `s_lastPasteGestureTick`；并在安装时把时刻清零。
-  - `onRenderFormat(CF_HDROP)`：若 `pasteGesturePending()` 为假（最近 1 s 无按键/鼠标按下 **且** 当前未按住 Ctrl/Shift），直接返回、不 `SetClipboardData`，只记录一条 debug 日志（`render request without a paste, keeping the offer`）。
-  - 真实粘贴（Explorer `Ctrl+V`、`Shift+Insert`、右键菜单 Paste）必然伴随按键或鼠标按下，或 Ctrl/Shift 仍被按住，命中门控后走原有的拉取 → 等待 → `SetClipboardData(真实 DROPFILES)`。
-  - 钩子在渲染完成、`clearFilePromise`、`onClipboardChange` 失去所有权、`WM_DESTROYCLIPBOARD`、`setClipboard`、析构时卸载。
+  - 第一版用 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` 低级钩子记手势，**实测失败**：钩子装在 core 主事件线程上，线程不泵钩子消息导致每次鼠标移动都卡在钩子超时上（鼠标严重卡顿），同时钩子回调根本不触发、`s_lastPasteGestureTick` 恒为 0，所有 `WM_RENDERFORMAT` 都被拒（粘贴无反应）。已废弃低级钩子（commit `71a540d51`）。
+  - 现方案：`setFilePromise` 启动一个 5 ms 轮询线程 `watchPasteInput()`，用 `GetAsyncKeyState` 采样（不拦截输入、零延迟开销）：修饰键（Ctrl/Shift/Alt）+ `V`/`Insert` 同时按下，或任一鼠标键按下沿（右键菜单 Paste 的点击）→ 记录 `s_lastPasteGestureTick`；安装时清零。另外在中继输入路径 `MSWindowsDesks::fakeKeyEvent`（`V`/`Insert` 按下且修饰键在）与 `fakeMouseButton`（按下）直接调用 `MSWindowsComputer::noteFilePasteGesture()`，避免注入按键过快时轮询漏采。
+  - `onRenderFormat(CF_HDROP)`：若 `pasteGesturePending()` 为假（最近 800 ms 无手势，且当前未同时按住修饰键+`V`/`Insert`），直接返回、不 `SetClipboardData`，只记录一条 debug 日志（`render request without a paste, keeping the offer`）。
+  - 真实粘贴（Explorer `Ctrl+V`、`Shift+Insert`、右键菜单 Paste）命中门控后走原有的拉取 → 等待 → `SetClipboardData(真实 DROPFILES)`。
+  - 轮询线程在渲染完成、`clearFilePromise`、`onClipboardChange` 失去所有权、`WM_DESTROYCLIPBOARD`、`setClipboard`、析构时停止并 join。
   - 重入保护：`m_filePromiseRendering` 防止等待期间再次进入渲染。
 - macOS 侧无需门控：`NSPasteboardItemDataProvider` 只在读取方真正请求 `public.file-url` 时调用，系统不会在注册后主动取数。
 
@@ -324,7 +325,7 @@ stateDiagram-v2
 1. macOS provider 的调用线程与 Finder 行为未实测（M0 先把关；兜底为 RustDesk 式占位+观察，但已知其家目录/30 s 限制）。
 2. Windows 延迟 `CF_HDROP` 在部分第三方文件管理器（非 Explorer）兼容未知（M0 验证；兜底 OLE 虚拟文件）。
 3. 粘贴同步等待期间，发起粘贴的应用会转圈直到传输完成（这是“粘贴才传”的固有代价；GUI 弹窗独立进程不卡，可取消；≤128 MB 局域网预期数秒内）。
-4. 剪贴板管理器/历史工具读取剪贴板：实测 Windows 上 Snipaste 与系统剪贴板历史会在 `SetClipboardData(CF_HDROP, NULL)` 后 ~15 ms 立即 `GetClipboardData`，触发 `WM_RENDERFORMAT` 导致“未粘贴就传输”。已通过粘贴手势门控修复（见 §10.3）；第三方工具若在用户按键/点击后 1 s 内读剪贴板仍有极小概率误触发。
+4. 剪贴板管理器/历史工具读取剪贴板：实测 Windows 上 Snipaste 与系统剪贴板历史会在 `SetClipboardData(CF_HDROP, NULL)` 后 ~15 ms 立即 `GetClipboardData`，触发 `WM_RENDERFORMAT` 导致“未粘贴就传输”。已通过粘贴手势门控修复（见 §10.3）；第三方工具若在用户粘贴手势后 800 ms 内读剪贴板仍有极小概率误触发。
 
 ---
 
