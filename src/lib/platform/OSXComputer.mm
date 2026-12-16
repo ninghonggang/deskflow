@@ -95,7 +95,10 @@ static NSMutableArray *s_filePromiseRetained = nil;
 static OSXFilePromiseContext *s_filePromiseContext = nullptr;
 
 static std::atomic<uint64_t> s_lastPasteGestureMs{0};
+static std::atomic<uint64_t> s_promiseInstalledMs{0};
 constexpr uint64_t kPasteGestureWindowMs = 800;
+// Ignore reads right after writeObjects; clipboard helpers poll within ~50 ms.
+constexpr uint64_t kPromiseInstallGraceMs = 500;
 // macOS virtual key code for the “V” key (US ANSI).
 constexpr uint32_t kVKPasteV = 9;
 
@@ -152,10 +155,18 @@ static bool filePasteGesturePending()
   if (self.context == nullptr || !self.context->fetch) {
     return;
   }
-  if (!filePasteGesturePending()) {
-    LOG_DEBUG("file promise: read without a paste, keeping the offer");
+  const uint64_t installed = s_promiseInstalledMs.load();
+  const uint64_t now = pasteGestureNowMs();
+  const bool inInstallGrace = installed != 0 && now - installed < kPromiseInstallGraceMs;
+  if (inInstallGrace && !filePasteGesturePending()) {
+    LOG_DEBUG("file promise: spurious read during install grace (%llums), keeping the offer",
+              static_cast<unsigned long long>(now - installed));
     return;
   }
+  // After the grace window, any provider callback is treated as a real paste
+  // (Finder retries ⌘V). Requiring a gesture here broke paste when key state
+  // was already released before the callback ran.
+  LOG_INFO("file promise: paste read accepted for item %d", self.itemIndex);
   const auto paths = self.context->fetch(self.itemIndex);
   if (paths.empty()) {
     return;
@@ -977,6 +988,7 @@ bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, File
       }
       s_filePromiseContext = context;
       s_lastPasteGestureMs.store(0);
+      s_promiseInstalledMs.store(pasteGestureNowMs());
 
       NSPasteboard *pb = [NSPasteboard generalPasteboard];
       [pb clearContents];
@@ -1358,9 +1370,9 @@ bool OSXComputer::onKey(CGEventRef event)
   bool isRepeat = (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 1);
 
   if (down && s_filePromiseContext != nullptr) {
-    const auto pasteMask =
-        static_cast<CGEventFlags>(kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate);
-    if ((macMask & pasteMask) != 0 && virtualKey == kVKPasteV) {
+    const bool cmdOrCtrl =
+        (macMask & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)) != 0;
+    if (cmdOrCtrl && (virtualKey == kVKPasteV || virtualKey == 0x09)) {
       noteFilePasteGesture();
     }
   }
