@@ -324,8 +324,12 @@ private:
   std::vector<std::string> m_readingPaths;
   //! Lazy file offer: CF_HDROP is registered for delayed rendering
   bool m_filePromiseActive = false;
+  bool m_filePromiseRendering = false;
   FilePromiseFetch m_filePromiseFetch;
   void onRenderFormat(UINT format);
+  void installPasteInputHooks();
+  void uninstallPasteInputHooks();
+  bool pasteGesturePending() const;
 
   // one desk per desktop and a cond var to communicate with it
   MSWindowsDesks *m_desks = nullptr;

@@ -32,6 +32,7 @@
 
 #include <Shlobj.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <comutil.h>
 #include <string.h>
@@ -104,6 +105,46 @@ HANDLE makeComputerDropFiles(const std::vector<std::string> &paths)
   std::memcpy(reinterpret_cast<char *>(drop) + sizeof(DROPFILES), payload.data(), payload.size() * sizeof(wchar_t));
   GlobalUnlock(handle);
   return handle;
+}
+
+// A delayed CF_HDROP is materialised by whoever reads the clipboard, and
+// clipboard helpers (Windows clipboard history, screenshot and clipboard
+// managers) read every new clipboard right away. Only hand out the files when
+// the user actually asked for a paste, i.e. a key or mouse button went down
+// moments ago (Ctrl+V, Shift+Insert, the Paste entry of a context menu).
+std::atomic<uint64_t> s_lastPasteGestureTick{0};
+HHOOK s_pasteKeyboardHook = nullptr;
+HHOOK s_pasteMouseHook = nullptr;
+constexpr uint64_t kPasteGestureWindowMs = 1000;
+
+void notePasteGesture()
+{
+  s_lastPasteGestureTick.store(GetTickCount64());
+}
+
+LRESULT CALLBACK pasteKeyboardLLProc(int code, WPARAM wParam, LPARAM lParam)
+{
+  if (code >= 0 && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+    notePasteGesture();
+  }
+  return CallNextHookEx(s_pasteKeyboardHook, code, wParam, lParam);
+}
+
+LRESULT CALLBACK pasteMouseLLProc(int code, WPARAM wParam, LPARAM lParam)
+{
+  if (code >= 0) {
+    switch (wParam) {
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+      notePasteGesture();
+      break;
+    default:
+      break;
+    }
+  }
+  return CallNextHookEx(s_pasteMouseHook, code, wParam, lParam);
 }
 
 } // namespace
@@ -181,6 +222,10 @@ MSWindowsComputer::~MSWindowsComputer()
   if (m_clipboardReader.joinable()) {
     m_clipboardReader.join();
   }
+  m_filePromiseActive = false;
+  m_filePromiseRendering = false;
+  m_filePromiseFetch = nullptr;
+  uninstallPasteInputHooks();
   if (m_isEnabled) {
     disable();
   }
@@ -367,7 +412,9 @@ bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 
   // Writing the clipboard replaces any lazy file offer we installed.
   m_filePromiseActive = false;
+  m_filePromiseRendering = false;
   m_filePromiseFetch = nullptr;
+  uninstallPasteInputHooks();
 
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
@@ -523,17 +570,57 @@ bool MSWindowsComputer::setFilePromise(const std::vector<std::string> &itemNames
   );
   m_filePromiseFetch = std::move(fetch);
   m_filePromiseActive = true;
+  m_filePromiseRendering = false;
   m_ownClipboard = true;
   m_clipboardSequenceNumber = GetClipboardSequenceNumber();
   m_clipboardSnapshot.reset();
   m_clipboardFilePaths.clear();
+  // Only gestures made after the offer arrived count as a paste.
+  s_lastPasteGestureTick.store(0);
+  installPasteInputHooks();
   return available;
 }
 
 void MSWindowsComputer::clearFilePromise()
 {
   m_filePromiseActive = false;
+  m_filePromiseRendering = false;
   m_filePromiseFetch = nullptr;
+  uninstallPasteInputHooks();
+}
+
+void MSWindowsComputer::installPasteInputHooks()
+{
+  if (s_pasteKeyboardHook == nullptr) {
+    s_pasteKeyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, pasteKeyboardLLProc, GetModuleHandle(nullptr), 0);
+  }
+  if (s_pasteMouseHook == nullptr) {
+    s_pasteMouseHook = SetWindowsHookEx(WH_MOUSE_LL, pasteMouseLLProc, GetModuleHandle(nullptr), 0);
+  }
+  LOG_DEBUG("file promise: paste input hooks kb=%p mouse=%p", s_pasteKeyboardHook, s_pasteMouseHook);
+}
+
+void MSWindowsComputer::uninstallPasteInputHooks()
+{
+  if (s_pasteKeyboardHook != nullptr) {
+    UnhookWindowsHookEx(s_pasteKeyboardHook);
+    s_pasteKeyboardHook = nullptr;
+  }
+  if (s_pasteMouseHook != nullptr) {
+    UnhookWindowsHookEx(s_pasteMouseHook);
+    s_pasteMouseHook = nullptr;
+  }
+  s_lastPasteGestureTick.store(0);
+}
+
+bool MSWindowsComputer::pasteGesturePending() const
+{
+  const uint64_t last = s_lastPasteGestureTick.load();
+  if (last != 0 && GetTickCount64() - last <= kPasteGestureWindowMs) {
+    return true;
+  }
+  // Ctrl+V or Shift+Insert is still held while the target app reads the clipboard.
+  return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 }
 
 void MSWindowsComputer::onRenderFormat(UINT format)
@@ -542,9 +629,21 @@ void MSWindowsComputer::onRenderFormat(UINT format)
   if (format != CF_HDROP) {
     return;
   }
+  if (m_filePromiseActive && m_filePromiseFetch && !pasteGesturePending()) {
+    // A clipboard helper asked for the files, not the user. Windows keeps the
+    // delayed format available when the owner does not render it, so the real
+    // paste will ask again.
+    LOG_DEBUG("file promise: render request without a paste, keeping the offer");
+    return;
+  }
+  if (m_filePromiseRendering) {
+    return;
+  }
   std::vector<std::string> paths;
   if (m_filePromiseActive && m_filePromiseFetch) {
+    m_filePromiseRendering = true;
     paths = m_filePromiseFetch(-1);
+    m_filePromiseRendering = false;
   }
   if (paths.empty()) {
     LOG_WARN("file promise: no staged files available when the paste asked for them");
@@ -559,6 +658,7 @@ void MSWindowsComputer::onRenderFormat(UINT format)
   }
   m_filePromiseActive = false;
   m_filePromiseFetch = nullptr;
+  uninstallPasteInputHooks();
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -1085,7 +1185,9 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
 
   case WM_DESTROYCLIPBOARD:
     m_filePromiseActive = false;
+    m_filePromiseRendering = false;
     m_filePromiseFetch = nullptr;
+    uninstallPasteInputHooks();
     *result = 0;
     return true;
 
@@ -1509,7 +1611,9 @@ void MSWindowsComputer::onClipboardChange()
   if (!MSWindowsClipboard::isOwnedByDeskflow()) {
     // Another application replaced the clipboard: any lazy file offer is gone.
     m_filePromiseActive = false;
+    m_filePromiseRendering = false;
     m_filePromiseFetch = nullptr;
+    uninstallPasteInputHooks();
     if (m_ownClipboard) {
       LOG_DEBUG("clipboard changed: lost ownership");
     } else {
