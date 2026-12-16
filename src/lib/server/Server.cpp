@@ -1647,9 +1647,12 @@ void Server::syncClipboards()
 
   for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
     ClipboardInfo &clipboard = m_clipboards[id];
-    // A bitmap/text grab from the remote after a COFR must not keep blocking sync
-    // with installPrimaryFilePromise (which only empties the local pasteboard).
-    if (clipboard.m_fileOffer.m_active && clipboardMarshalledWithoutFiles(clipboard.m_clipboard.marshall())) {
+    // Eager text/image from the peer supersedes a COFR, but use marshalled
+    // clipboardData (what we last committed), not m_clipboard.marshall(): the
+    // in-memory Clipboard can still hold an old PNG from setClipboard while
+    // clipboardData is the COFR descriptor (Win→Mac file copy regression).
+    if (clipboard.m_fileOffer.m_active && clipboard.m_clipboardData != clipboard.m_fileOffer.m_descriptor &&
+        clipboardMarshalledWithoutFiles(clipboard.m_clipboardData)) {
       clipboard.m_fileOffer = FileOffer{};
       clipboard.m_fileOfferSentTo = nullptr;
       clipboard.m_fileOfferSentSeq = 0;
