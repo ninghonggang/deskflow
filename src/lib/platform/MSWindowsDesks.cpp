@@ -301,7 +301,9 @@ void MSWindowsDesks::fakeMouseButton(ButtonID button, bool press)
     return;
   }
 
-  if (press) {
+  // Left-button presses are relayed for normal clicks; only note a paste gesture
+  // for the right button (context-menu Paste).
+  if (press && button == kButtonRight) {
     MSWindowsComputer::noteFilePasteGesture();
   }
 

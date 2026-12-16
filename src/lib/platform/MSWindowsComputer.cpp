@@ -135,9 +135,9 @@ bool pasteKeyDown()
 
 bool pasteClickDown()
 {
-  return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
-         (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0 ||
-         (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0;
+  // Only the right button (context-menu Paste) counts. Left-clicks happen on
+  // almost every screen switch and were firing WM_RENDERFORMAT transfers.
+  return (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 }
 
 void watchPasteInput()
@@ -543,6 +543,13 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
     if (snapshotData.size() > 4 ||
         (deskflow::fileclip::lazyFileClipboard() && !m_clipboardFilePaths.empty())) {
       return Clipboard::copy(dst, m_clipboardSnapshot.get());
+    }
+    // A delayed CF_HDROP promise from the server is not shareable payload; do not
+    // reuse an empty snapshot that only exists because of that placeholder.
+    if (m_filePromiseActive) {
+      LOG_DEBUG("file promise: ignoring empty clipboard snapshot while the lazy offer is active (seq=%u)",
+                m_snapshotSequenceNumber);
+      return false;
     }
     LOG_INFO("file clip: empty clipboard snapshot (seq=%u), re-reading synchronously",
              m_snapshotSequenceNumber);

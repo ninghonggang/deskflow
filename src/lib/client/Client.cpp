@@ -409,8 +409,14 @@ void Client::sendClipboard(ClipboardID id)
   // Protocol 1.9 peers take files by paste-time fetch: only advertise the
   // metadata here, never read or send the contents now.
   if (m_serverFileClipboard && m_enableClipboard) {
+    Clipboard probe;
+    m_computer->getClipboard(id, &probe);
+    const std::string probeData = probe.marshall();
+    const bool eagerNonFile = probeData.size() > 4 &&
+                              IClipboard::findFormatInPayload(probeData, IClipboard::Format::FileList) !=
+                                  IClipboard::FormatPresence::Present;
     std::vector<std::string> paths;
-    if (m_computer->getClipboardFilePaths(id, paths)) {
+    if (!eagerNonFile && m_computer->getClipboardFilePaths(id, paths)) {
       const auto manifest = deskflow::fileclip::manifestFromPaths(paths);
       if (manifest) {
         const uint64_t total = manifest->totalSize();
@@ -443,6 +449,11 @@ void Client::sendClipboard(ClipboardID id)
           return;
         }
       }
+    }
+    if (eagerNonFile) {
+      m_fileOfferPaths[id].clear();
+      m_fileOfferDescriptor[id].clear();
+      m_fileOfferSeq[id] = 0;
     }
   }
 

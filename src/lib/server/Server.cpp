@@ -15,6 +15,7 @@
 #include "deskflow/DeskflowException.h"
 #include "deskflow/FileClip.h"
 #include "deskflow/FileClipboard.h"
+#include "deskflow/IClipboard.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -43,6 +44,19 @@
 #endif
 
 using namespace deskflow::server;
+
+namespace {
+
+//! True when marshalled clipboard data is eager text/image/etc., not a file-list payload.
+bool clipboardMarshalledWithoutFiles(const std::string &data)
+{
+  if (data.size() <= 4) {
+    return false;
+  }
+  return IClipboard::findFormatInPayload(data, IClipboard::Format::FileList) != IClipboard::FormatPresence::Present;
+}
+
+} // namespace
 
 namespace {
 
@@ -1621,6 +1635,13 @@ void Server::syncClipboards()
 
   for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
     ClipboardInfo &clipboard = m_clipboards[id];
+    // A bitmap/text grab from the remote after a COFR must not keep blocking sync
+    // with installPrimaryFilePromise (which only empties the local pasteboard).
+    if (clipboard.m_fileOffer.m_active && clipboardMarshalledWithoutFiles(clipboard.m_clipboard.marshall())) {
+      clipboard.m_fileOffer = FileOffer{};
+      clipboard.m_fileOfferSentTo = nullptr;
+      clipboard.m_fileOfferSentSeq = 0;
+    }
     if (clipboard.m_fileOffer.m_active) {
       const bool ownerIsPrimary = clipboard.m_clipboardOwner == getName(m_primaryClient);
       if (ownerIsPrimary) {
