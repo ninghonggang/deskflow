@@ -33,6 +33,9 @@
 #include "platform/OSXPasteboardPeeker.h"
 #include "platform/OSXScreenSaver.h"
 
+#include <atomic>
+#include <chrono>
+
 #include <AppKit/NSEvent.h>
 #include <AppKit/NSPasteboard.h>
 #include <AppKit/NSPasteboardItem.h>
@@ -91,6 +94,33 @@ struct OSXFilePromiseContext
 static NSMutableArray *s_filePromiseRetained = nil;
 static OSXFilePromiseContext *s_filePromiseContext = nullptr;
 
+static std::atomic<uint64_t> s_lastPasteGestureMs{0};
+constexpr uint64_t kPasteGestureWindowMs = 800;
+// macOS virtual key code for the “V” key (US ANSI).
+constexpr uint32_t kVKPasteV = 9;
+
+static uint64_t pasteGestureNowMs()
+{
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count()
+  );
+}
+
+static void noteFilePasteGesture()
+{
+  s_lastPasteGestureMs.store(pasteGestureNowMs());
+}
+
+static bool filePasteGesturePending()
+{
+  const uint64_t last = s_lastPasteGestureMs.load();
+  if (last != 0 && pasteGestureNowMs() - last <= kPasteGestureWindowMs) {
+    return true;
+  }
+  return false;
+}
+
 @interface DeskflowFilePromiseItem : NSObject <NSPasteboardItemDataProvider>
 @property (nonatomic, assign) int itemIndex;
 @property (nonatomic, assign) OSXFilePromiseContext *context;
@@ -107,6 +137,10 @@ static OSXFilePromiseContext *s_filePromiseContext = nullptr;
     return;
   }
   if (self.context == nullptr || !self.context->fetch) {
+    return;
+  }
+  if (!filePasteGesturePending()) {
+    LOG_DEBUG("file promise: read without a paste, keeping the offer");
     return;
   }
   const auto paths = self.context->fetch(self.itemIndex);
@@ -929,6 +963,7 @@ bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, File
         s_filePromiseContext = nullptr;
       }
       s_filePromiseContext = context;
+      s_lastPasteGestureMs.store(0);
 
       NSPasteboard *pb = [NSPasteboard generalPasteboard];
       [pb clearContents];
@@ -1191,6 +1226,9 @@ bool OSXComputer::onMouseButton(bool pressed, uint16_t macButton)
 
   if (pressed) {
     LOG_VERBOSE("event: button press button=%d", button);
+    if (s_filePromiseContext != nullptr) {
+      noteFilePasteGesture();
+    }
     if (button != kButtonNone) {
       KeyModifierMask mask = m_keyState->getActiveModifiers();
       sendEvent(EventTypes::PrimaryComputerButtonDown, ButtonInfo::alloc(button, mask));
@@ -1305,6 +1343,14 @@ bool OSXComputer::onKey(CGEventRef event)
   bool down = (eventKind == kCGEventKeyDown);
   bool up = (eventKind == kCGEventKeyUp);
   bool isRepeat = (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 1);
+
+  if (down && s_filePromiseContext != nullptr) {
+    const auto pasteMask =
+        static_cast<CGEventFlags>(kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate);
+    if ((macMask & pasteMask) != 0 && virtualKey == kVKPasteV) {
+      noteFilePasteGesture();
+    }
+  }
 
   // map event to keys
   KeyModifierMask mask;

@@ -53,11 +53,22 @@
 
 ---
 
-## 3. 目标业务流程（两端统一）
+## 3. 目标业务流程（两端统一，需求确认稿）
 
-**复制（本机，文件）→ 只登记并生成描述符，不发数据、不弹窗 → 鼠标移到另一台，只发 Offer（描述符），目标端把本机剪贴板设为“惰性承诺”，不传数据、不弹窗 → 在对端粘贴，OS 回调 Deskflow → 目标端拉取（CFET）→ 源端按块读取文件发送（FCHK）→ 目标端写临时文件、校验、发布为真实本地剪贴板 → 发起粘贴的应用拿到数据，粘贴完成 → 两端弹出过进度：完成显示 Done，5 秒关闭。**
+**四步抽象（Mac / Windows 语义完全一致）**
 
-关键点：**粘贴这一步是同步交付**——发起粘贴的应用会等 Deskflow 把文件取完才拿到结果，等待期间 Deskflow 的进度弹窗可见、可隐藏、可取消；粘贴完成后应用复制的是已落在本地临时目录的真实文件（Finder/Explorer 要求真实文件，见 §1.1 教训）。
+| 步 | 用户动作 | 网络 / 磁盘 | UI |
+|---|---|---|---|
+| ① 复制 | 在本机复制文件 | **零字节**；只在源机登记 owner/seq + 本地描述符 | 无弹窗 |
+| ② 跨屏 | 鼠标切到对端 | 只发 **COFR**（描述符）；对端安装 **Clipboard Promise** 占位 | 无弹窗、无进度 |
+| ③ 粘贴 | 在对端 ⌘V / Ctrl+V 等 | OS 回调 → **CFET** → **FCHK/FFIN** 真实传输 | **仅此刻**出现进度弹窗 |
+| ④ 完成 | 应用粘出文件 | 交付本地真实路径 | Done → **5 s** 关闭 |
+
+**核心原则**：传输由**目标机在粘贴时读取剪贴板**触发，不由复制或跨屏触发。弹窗只对应真实文件传输。
+
+**Clipboard Promise**：用系统惰性供给（macOS `NSPasteboardItemDataProvider`、Windows `SetClipboardData(CF_HDROP,NULL)` + `WM_RENDERFORMAT`），Deskflow 不做 prefetch。
+
+**粘贴这一步是同步交付**——发起粘贴的应用会等 Deskflow 把文件取完；进度弹窗在 GUI 进程，可取消；交付物为临时目录中的真实文件（见 §1.1）。
 
 ```
 复制 ──► 登记(本机, 不传) ──► 移过去 ──► Offer(仅描述符) ──► 目标端置惰性承诺
@@ -115,7 +126,24 @@ sequenceDiagram
     M->>W: end → 两端 Done，5 s 后关闭
 ```
 
-### 3.3 边界流程
+### 3.3 代码落点（与上表逐步对齐）
+
+| 步 | Mac（Server / Primary） | Windows（Client） |
+|---|---|---|
+| ① 复制 | `handleClipboardGrabbed` → `onClipboardChanged`：**先** `getClipboardFilePaths` → `handlePrimaryFileOffer`（只写 `m_fileOffer`/`clipboardData`，不发 COFR） | `handleClipboardGrabbed`：有文件路径则**只** `m_ownClipboard=true`，**不** grab/COFR |
+| ② 跨屏 | `syncClipboards()`（鼠标静止或 `syncClipboardsBeforeInput`）：向 `m_active` 发 COFR，或 `m_active==primary` 时 `installPrimaryFilePromise` | `leave()`：`onGrabClipboard` + `sendClipboard` → **COFR** |
+| ③ 粘贴 | `provideDataForType`（门控 §10.4）→ `CFET` → `FCHK` | `onRenderFormat`（门控 §10.3）→ `CFET` → `FCHK` |
+| 文本/图片 | 仍 eager：`onClipboardChanged` / `ClipboardSender` | 仍 eager：`sendClipboard` 非文件分支 |
+
+**Server 须知**：Client 在 ② 发 grab+COFR 时，COFR 常比 `ClipboardGrabbed` 事件先到，须 `onFileClipboardOffer` **adopt** 发送方（§13.1）。Primary 读文件应用 `getClipboardFilePaths`，勿单靠 `marshall()`（懒模式会去掉 `FileList`）。
+
+日志（Win→Mac，成功）：
+
+1. ② `leave`：`file clip: offered …`
+2. Mac：`installing lazy promise`（无 `primary pasted`）
+3. ③ ⌘V：`primary pasted, fetching` → 进度弹窗
+
+### 3.4 边界流程
 
 | 场景 | 行为 |
 |---|---|
@@ -128,7 +156,7 @@ sequenceDiagram
 | 超 128 MB | 在生成描述符阶段即拒绝（沿用 `clipboardOverLimit`、状态栏提示）；不发布 Offer，不弹窗 |
 | 目标端取消 / 关弹窗 | 取消当前任务、清临时文件；目标端剪贴板占位撤销，粘贴应用得到失败 |
 | 同一文件重复粘贴 | 第二次起本地临时文件已存在（按 seq+文件缓存），直接本地返回，不再传 |
-| 剪贴板历史 / 剪贴板管理器读取 | **不触发拉取**：Windows 端在 `WM_RENDERFORMAT` 时若无粘贴手势（1 s 内无按键/鼠标按下、也未按住 Ctrl/Shift）就不调用 `SetClipboardData`，延迟格式保持可用，等真实粘贴再渲染；macOS 端由 pasteboard 惰性取数，只在真正读取 `public.file-url` 时才回调 |
+| 剪贴板历史 / 剪贴板管理器读取 | **不触发拉取**：Windows `WM_RENDERFORMAT`、macOS `provideDataForType` 均要求粘贴手势（§10.3 / §10.4）；拒绝时占位仍有效，真实粘贴会再次回调 |
 | 旧协议对端（<1.9） | 文件走原有 eager 同步（保持旧行为不崩），文本/图片也照旧；状态栏不承诺新语义 |
 | 拷贝目录 | 描述符带相对路径（`dir/sub/file`），目标端按结构重建目录后再交付 |
 
@@ -140,10 +168,11 @@ sequenceDiagram
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| `FileClipboardService`（新增） | `src/lib/deskflow/`（core 进程内） | 文件剪贴板状态机：登记 owner/seq、生成 Offer、处理 CFET/FCHK、管理拉取任务、取消、超时、校验、临时目录清理 |
-| `FileTransferChannel`（接口，新增） | `src/lib/deskflow/` | 抽象“怎么把字节从 A 送到 B”（当前实现＝既有 TLS 连接上的分块协议 `FCHK`；未来可替换为其他通道而不动上层） |
-| `StagingStore`（新增） | core | 临时目录管理：`<tmp>/deskflow-clip/<seq>/<index>-<name>`，流式写入、先 `.part` 后改名、SHA-256 校验、容量上限（≤ 128 MB/任务）、按 seq 清理 + 启动/退出清理残留 + 24 h 过期清理 |
-| `PlatformPromise`（平台适配） | `OSXClipboard` / `MSWindowsClipboard` | 待实现的 OS 惰性供给钩子：macOS pasteboard provider；Windows delayed rendering（WM_RENDERFORMAT/ALLFORMATS） |
+| `deskflow::fileclip`（`FileClipboard.{h,cpp}`） | `src/lib/deskflow/` | 协议编解码、`Source`/`Sender`、`Sink`/`Receiver`、64 KiB `FCHK`、`FFIN` 摘要、`FCNL`、30 s 无活动、`requestTransferCancel()` |
+| Server 编排 | `src/lib/server/Server.cpp` | `FileOffer`、`onFileClipboardOffer/Fetch/…`、`syncClipboards`、`installPrimaryFilePromise`、`handlePrimaryFileOffer`、看门狗、IPC 失败 |
+| Client 编排 | `Client.cpp` + `ServerProxy1_9.cpp` | 复制时 `COFR`、`fetchFilePathsFor` 粘贴阻塞拉取 |
+| 临时落盘 | `fileclip::Sink` / `filedrag::FileWriter` | `.part` → 校验 → 改名；`Receiver::complete()` 返回路径列表 |
+| 平台惰性占位 | `OSXComputer` / `MSWindowsComputer` | macOS `NSPasteboardItemDataProvider`；Windows 延迟 `CF_HDROP` + §10.3 粘贴门控 |
 | 源端文件读取（改） | `OSXClipboard` / `MSWindowsClipboard` 的 `get(FileList)` 拆出 | 描述符阶段只取文件清单+大小+哈希（哈希按需延后到发送时算，或复用现有读取）；发送阶段按 `(fileIndex, offset, length)` 读指定区间，不整包 marshall |
 | 进度弹窗（现有） | `ClipboardProgressDialog` / `MainWindow` / `CoreProcess` | 复用现有：仅文件、角落、不抢焦点、可隐藏、5 s 自动关；增加**失败态标红** + 状态栏提示 |
 | 文本/图片旧路径 | `ClipboardSender` / `ServerProxy` / `ClientProxy1_6`（基本回滚） | 与文件路径完全独立，任何情况不弹窗 |
@@ -168,7 +197,7 @@ sequenceDiagram
 
 ### 4.4 稳定与资源账
 
-- 内存：`FileContentsRequest` 式按块 512 KiB（对齐既有 `ClipboardChunk` 块大小），源端读块、目标端写块后立即释放；不整包 marshall 进内存（改掉现状 128 MB 全量驻留）。
+- 内存：文件块 **64 KiB**（`filedrag::kChunkSize` / `FileClipboard::kChunkSize`，与 `FCHK` 一致；文本 eager 仍用 `ClipboardSender` 64 KiB 分块）。源端读块、目标端写块后立即释放；不整包 marshall 进内存。
 - 磁盘：仅临时目录内 ≤128 MB/任务；先写 `.part`，校验通过再原子改名；新任务/退出/24 h 清旧。
 - CPU：无轮询、无 FUSE、无常驻线程；复制时只做 `stat` + 文件清单（毫秒级）；哈希在发送时边读边算。
 - 网络：只在“对端粘贴”瞬间使用既有连接；带宽与现状一致，但**不再在复制/切屏时浪费**。
@@ -183,8 +212,9 @@ sequenceDiagram
 |---|---|---|---|
 | `COFR` | Data | `id(1)`, `seq(4)`, `descriptor` | 文件剪贴板 Offer。descriptor 是紧凑编码：`totalSize(8)`, `fileCount(4)`，每个文件 `relPath(len+utf8)`, `size(8)`, `sha256(32B)`（目录项 `size=-1`）。**只含元数据，不含内容**；含 `FileList` 的剪贴板才发 |
 | `CFET` | Command | `id(1)`, `seq(4)` | 目标端粘贴时发起拉取；必须匹配当前 owner 与 seq，否则忽略并回失败 |
-| `FCHK` | Data | `id(1)`, `seq(4)`, `fileIndex(4)`, `offset(8)`, `data` | 源端→目标端文件块（512 KiB 或余量）；`offset+len==size` 表示该文件结束；目录不传内容 |
-| `FCNL` | Command | `id(1)`, `seq(4)`, `reason(1)` | 取消/失败（用户取消、seq 过期、读文件失败、校验失败），双向可发；接收方终止任务、清理、标红 |
+| `FCHK` | Data | `id(1)`, `seq(4)`, `fileIndex(4)`, `offset(8)`, `data` | 源端→目标端文件块（**64 KiB** 或余量） |
+| `FFIN` | Data | `id(1)`, `seq(4)`, `fileIndex(4)`, `digest(32B)` | 单文件结束 + SHA-256（与 `Source`/`Sink` 校验一致） |
+| `FCNL` | Command | `id(1)`, `seq(4)`, `reason(1)` | 取消/失败（`User/Superseded/SourceFailed/VerifyFailed/Timeout` 等），双向可发；接收方终止任务、清理、标红 |
 
 - 进度：沿用 core→GUI 的 `clipboardSending`/`clipboardReceiving`/`clipboardProgress`/`clipboardSent`/`clipboardReceived`，新增 `clipboardFailed(peer, reason)` 驱动弹窗标红 + 状态栏提示；定时器 100 ms 节流不变。
 - 协商：Hello/HelloBack 版本 1.9；两端都 ≥1.9 才启用文件新路径；否则文件走旧 eager，文本/图片始终旧路径。
@@ -254,7 +284,7 @@ stateDiagram-v2
 | # | 场景 | 期望 |
 |---|---|---|
 | A1 | Windows 复制文件，不动鼠标，本机粘贴 | 无弹窗、无网络传输日志；本机粘贴成功 |
-| A2 | Windows 复制文件 → 鼠标移到 Mac（不粘贴） | 无传输、无弹窗；Mac 剪贴板无新文件 |
+| A2 | Windows 复制文件 → 鼠标移到 Mac（不粘贴） | 无 `FCHK`/进度弹窗；Mac 上为**惰性占位**（provider / 延迟 `CF_HDROP`），磁盘上尚无落地文件，Finder 此时 ⌘V 才会拉取 |
 | A3 | 续 A2，Mac `⌘V` | 此刻两端出现进度（仅文件）；Mac 临时目录生成文件并校验一致；完成后 Done、5 s 关；Finder 粘出完整文件（大小+SHA-256 比对） |
 | A4 | Mac 复制文件 → 移到 Windows（不粘贴） | 无传输、无弹窗 |
 | A5 | 续 A4，Windows `Ctrl+V` | 同 A3，Explorer 粘出完整文件 |
@@ -316,7 +346,12 @@ stateDiagram-v2
   - 真实粘贴（Explorer `Ctrl+V`、`Shift+Insert`、右键菜单 Paste）命中门控后走原有的拉取 → 等待 → `SetClipboardData(真实 DROPFILES)`。
   - 轮询线程在渲染完成、`clearFilePromise`、`onClipboardChange` 失去所有权、`WM_DESTROYCLIPBOARD`、`setClipboard`、析构时停止并 join。
   - 重入保护：`m_filePromiseRendering` 防止等待期间再次进入渲染。
-- macOS 侧无需门控：`NSPasteboardItemDataProvider` 只在读取方真正请求 `public.file-url` 时调用，系统不会在注册后主动取数。
+- macOS 侧同样需要门控（§10.4）：注册 promise 后剪贴板管理器会立刻读 `public.file-url`，误触发 CFET/进度。
+
+### 10.4 macOS：仅真实粘贴才走 provider 拉取
+
+- 现象（2026-12-16）：Windows 复制后鼠标回到 Mac，`installPrimaryFilePromise` → `writeObjects` 后 **约同一时刻** 剪贴板助手读取 pasteboard → `provideDataForType` → `CFET` → 进度弹窗，用户尚未 ⌘V。
+- 实现（`OSXComputer.mm`）：`provideDataForType` 在 `filePasteGesturePending()` 为假时直接 return（延迟供给仍有效）；`⌘V`/`Ctrl+V`（keycode 9 + 修饰键）与鼠标按下记录 `s_lastPasteGestureMs`（800 ms 窗口，与 Windows 对齐）。
 
 ---
 
@@ -350,3 +385,43 @@ stateDiagram-v2
 - `Source`：复用 `filedrag::Manifest/FileReader`，按 64 KiB 流式读并逐文件算 SHA-256，含偏移统计。
 - `Sink`：复用 `filedrag::FileWriter` 落到临时目录（`.part`→校验后改名），校验顺序/大小/偏移/摘要；`complete()`、`stagedItems()`、`keep()`、`abort()`。
 - 单测 8 项全过：描述符往返、Source 流式读+摘要、Sink 全流程落盘、偏移乱序拒绝、摘要不符拒绝、超大块/非法条目拒绝。
+
+---
+
+## 13. 协议顺序、所有权与回归修复（实现备忘）
+
+### 13.1 `kMsgCClipboard`（grab）与 `COFR` 的竞态
+
+Client 复制文件时**在同一 TCP 流上先发 grab、紧接着发 COFR**（`Client::handleClipboardGrabbed` → `onGrabClipboard` → `sendClipboard` → `onFileOffer`）。Server 侧：
+
+- `recvGrabClipboard` 把 `ClipboardGrabbed` **入事件队列**（异步）；
+- `recvFileOffer` 在 `parseMessage` 里**同步**调 `Server::onFileClipboardOffer`。
+
+因此 COFR 常先于 grab 处理，此时 `m_clipboards[id].m_clipboardOwner` 仍指向 **Primary（Mac 屏名）**，旧逻辑会因 owner 不匹配直接丢弃 offer（Win→Mac 粘贴无反应）。
+
+**修复**（`onFileClipboardOffer`）：
+
+1. 仅当发送方**曾是 owner** 时用 `seq < m_clipboardSeqNum` 判过期（与 `handleClipboardGrabbed` 注释一致：换电脑后 seq 不可横向比较）。
+2. 若发送方不是 owner 且当前 owner **仍是 Primary**，视为「COFR 先于 grab」：先 **adopt** 发送方为 owner，再安装 `m_fileOffer`。
+3. 若当前 owner 已是另一台 Client（非 Primary），拒绝 offer，避免乱序包误采纳。
+
+随后到达的 grab 为 **same-owner**（已在 COFR 中 adopt），`handleClipboardGrabbed` **不得**因 same-owner grab 清空 `m_fileOffer`（否则 offer 刚装上就被擦掉）。
+
+### 13.2 `clipboardData` 与 `m_clipboard.marshall()` 分叉
+
+`syncClipboards` 判断「eager 文本/图片是否取代 COFR」时，必须比对 **`clipboardData`（上次提交的字节）**，不能对内存里的 `Clipboard` 再 `marshall()`：Primary 上 `setClipboard` 后内存里可能仍是旧 PNG，而 `clipboardData` 已是 Win 发来的 COFR descriptor，误判会清掉 file offer。
+
+### 13.3 GUI ↔ core IPC
+
+进度/失败走 `CoreIpc`；**只重启 core 不重启 GUI** 时弹窗不会出现（传输仍可能成功）。运维应保证单实例 GUI+core（见 `tools/ai/mac-start.sh --restart`、`docs/dev/cursor_mac_ops.md`）。
+
+### 13.4 代码索引（复核用）
+
+| Concern | 位置 |
+|---|---|
+| 分类文件 vs eager | `Client::sendClipboard`、`Server::onClipboardChanged` + `clipboardMarshalledWithoutFiles` |
+| 鼠标静止同步 | `syncClipboardsWhenMouseIdle`、`msUntilMouseIdle`、`syncClipboardsBeforeInput` |
+| Mac 粘贴拉取 | `installPrimaryFilePromise` → `ServerFileFetchRequest` → `handleFileFetchRequest` → `CFET` |
+| Win 粘贴拉取 | `MSWindowsComputer::onRenderFormat` + `ServerProxy1_9::fetchFilePathsFor` |
+| Win 后台读路径 | `MSWindowsComputer` 读路径线程（纯文件复制、不发 eager） |
+| Mac 截图→Win eager | Primary grab 后 `onClipboardChanged`（`39589cdb2` 一类修复） |

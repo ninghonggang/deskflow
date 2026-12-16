@@ -64,7 +64,7 @@ bash tools/ai/logs.sh --grep 'WM_RENDERFORMAT|file promise|file clip'
 | Windows 运行程序 | `C:\Program Files\Deskflow\deskflow-core.exe` / `deskflow.exe`（CI 产物解压替换） |
 | 设备 | Mac（server）`192.168.0.53`：24800 端口，screen 名 `NhgMacBook`；Windows（client）`192.168.0.51`：screen 名 `DESKTOP-0J9OKKC` |
 | Mac 配置 | `~/Library/Deskflow/Deskflow.conf`、`~/Library/Deskflow/deskflow-server.conf` |
-| 设计文档 | `docs/dev/clipboard_lazy_transfer.md`（§10.1 进度、§10.2 M4 细节、§10.3 Windows 门控、§11 风险、§12 M0 实测） |
+| 设计文档 | `docs/dev/clipboard_lazy_transfer.md`（§3.3 触发时机、§10 M4/门控、§13 协议顺序与回归、§11 风险、§12 M0 实测） |
 | 协议参考 | `docs/dev/protocol_reference.md`（新增 1.9 消息） |
 
 目标需求（已确认，2026-12-16）：
@@ -166,7 +166,7 @@ ditto build-clipboard/bin/Deskflow.app /Applications/Deskflow-TIS.app   # 覆盖
 
 ## 6. 接手要点 / 下一步
 
-1. **先复测 §4 的 A4→A5→A3**。若 Windows 粘贴仍失败：
+1. **先复测 A4→A5→A3**。Win→Mac 若仍无反应，查 Mac `~/deskflow.log` 是否出现 `file offer: ignored … owned by`（应为 `adopting owner` + `installing lazy promise`）；根因见 `clipboard_lazy_transfer.md` §13.1。若 Windows 粘贴仍失败：
    - 看 `core-interactive.log` 是否有 `WM_RENDERFORMAT ... render request without a paste`（说明手势未被识别——检查是否装了旧二进制 `8cfffcfed`，旧版会打 `paste input hooks` 且鼠标卡）；
    - 若无任何 `WM_RENDERFORMAT`，看目标应用是否根本没请求 CF_HDROP（用 `IsClipboardFormatAvailable`/简单程序验证）；
    - 若出现 `rendered N file(s)` 而 Mac 没收到 `CFET`，查网络/协议版本协商（`minor>=9`）与 `ServerProxy1_9::fetchFilePathsFor` 日志。

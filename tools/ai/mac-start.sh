@@ -22,9 +22,11 @@ GUI="$APP/Contents/MacOS/Deskflow"
 WAIT_SEC="${DESKFLOW_MAC_WAIT_SEC:-12}"
 
 STATUS=0
+RESTART=0
 for arg in "$@"; do
   case "$arg" in
     --status) STATUS=1 ;;
+    --restart) RESTART=1 ;;
     --uninstall-agent)
       UID_NUM="$(id -u)"
       launchctl bootout "gui/$UID_NUM/org.deskflow.deskflow-tis.core" 2>/dev/null || true
@@ -79,7 +81,21 @@ if [ "$STATUS" = 1 ]; then
   exit 0
 fi
 
-if listening && gui_running; then
+stop_deskflow() {
+  log "stopping deskflow-core and GUI for clean IPC"
+  pkill -x deskflow-core 2>/dev/null || true
+  pkill -f "$GUI$" 2>/dev/null || true
+  for _ in $(seq 1 6); do
+    if ! listening && ! gui_running; then
+      return 0
+    fi
+    sleep 1
+  done
+}
+
+if [ "$RESTART" = 1 ]; then
+  stop_deskflow
+elif listening && gui_running; then
   log "already up (GUI + :24800)"
   print_status
   exit 0
@@ -100,7 +116,7 @@ done
 print_status
 
 if ! listening; then
-  if grep -q 'assistive devices does not trust' ~/deskflow.log 2>/dev/null; then
+  if tail -n 30 ~/deskflow.log 2>/dev/null | grep -q 'assistive devices does not trust'; then
     die "TCC: authorize Cursor.app AND Deskflow-TIS in Accessibility, then retry"
   fi
   die "24800 not listening after ${WAIT_SEC}s — see $MAC_GUI_LOG and ~/deskflow.log"

@@ -1544,17 +1544,20 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   }
 
   // Protocol 1.9: files by metadata only — but text/image must stay eager (A6 screenshots).
+  // Lazy mode strips FileList from marshall(); read paths from the OS pasteboard first.
   if (sender == m_primaryClient && m_enableClipboard) {
+    std::vector<std::string> paths;
+    if (m_primaryClient->getClipboardFilePaths(id, paths)) {
+      if (handlePrimaryFileOffer(id, seqNum, paths)) {
+        return;
+      }
+    }
     Clipboard probe;
     if (m_primaryClient->getClipboard(id, &probe)) {
       const std::string probeData = probe.marshall();
       if (!clipboardMarshalledWithoutFiles(probeData)) {
-        std::vector<std::string> paths;
-        if (m_primaryClient->getClipboardFilePaths(id, paths)) {
-          if (handlePrimaryFileOffer(id, seqNum, paths)) {
-            return;
-          }
-        }
+        // Clipboard still advertises file formats we could not enumerate.
+        LOG_DEBUG("computer \"%s\" clipboard %d has files but path read failed", getName(sender).c_str(), id);
       }
     }
   }
@@ -2737,16 +2740,31 @@ void Server::onFileClipboardOffer(BaseClientProxy *sender, ClipboardID id, uint3
     return;
   }
   ClipboardInfo &clipboard = m_clipboards[id];
-  if (clipboard.m_clipboardOwner != getName(sender)) {
-    LOG_DEBUG(
-        "file offer: ignored id=%d seq=%u from \"%s\" (clipboard owned by \"%s\")", static_cast<int>(id), seq,
-        getName(sender).c_str(), clipboard.m_clipboardOwner.c_str()
-    );
-    return;
-  }
-  if (seq < clipboard.m_clipboardSeqNum) {
+  const std::string senderName = getName(sender);
+  const bool senderWasOwner = clipboard.m_clipboardOwner == senderName;
+  // Grab is queued as an event; COFR is handled on the wire synchronously and
+  // often arrives before ClipboardGrabbed runs, so the owner still names the
+  // previous computer here. Accept a non-stale COFR and adopt the sender.
+  if (senderWasOwner && seq < clipboard.m_clipboardSeqNum) {
     LOG_DEBUG("file offer: ignored stale id=%d seq=%u (have %u)", static_cast<int>(id), seq, clipboard.m_clipboardSeqNum);
     return;
+  }
+  if (!senderWasOwner) {
+    // Cross-owner seq numbers are not comparable; only adopt when the primary
+    // still holds ownership — the usual COFR-before-grab race on Win→Mac copy.
+    const std::string primaryName = getName(m_primaryClient);
+    if (clipboard.m_clipboardOwner != primaryName) {
+      LOG_DEBUG(
+          "file offer: ignored id=%d seq=%u from \"%s\" (clipboard owned by \"%s\")", static_cast<int>(id), seq,
+          senderName.c_str(), clipboard.m_clipboardOwner.c_str()
+      );
+      return;
+    }
+    LOG_DEBUG(
+        "file offer: adopting owner \"%s\" for id=%d seq=%u (was \"%s\")", senderName.c_str(), static_cast<int>(id),
+        seq, clipboard.m_clipboardOwner.c_str()
+    );
+    clipboard.m_clipboardOwner = senderName;
   }
   const auto manifest = deskflow::fileclip::decodeDescriptor(descriptor);
   if (!manifest || manifest->entries.empty()) {

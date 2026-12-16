@@ -261,9 +261,10 @@ bool Client::leave()
   m_computer->leave();
 
   if (m_enableClipboard) {
-    // a copy is sent when it's made, and reading a large clipboard again here would block input
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
       if (m_ownClipboard[id] && !m_sentClipboard[id]) {
+        // Lazy files defer grab+COFR until the pointer leaves this screen (step ②).
+        m_server->onGrabClipboard(id);
         sendClipboard(id);
       }
     }
@@ -757,15 +758,20 @@ void Client::handleClipboardGrabbed(const Event &event)
 
   const auto *info = static_cast<const IComputer::ClipboardInfo *>(event.getData());
 
-  // grab ownership
-  m_server->onGrabClipboard(info->m_id);
-
-  // we now own the clipboard and it has not been sent to the server
   m_ownClipboard[info->m_id] = true;
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // send now rather than on leave, so a wayland server gets it while it's still allowed to offer it locally
+  if (m_serverFileClipboard) {
+    std::vector<std::string> paths;
+    if (m_computer->getClipboardFilePaths(info->m_id, paths) && !paths.empty()) {
+      // Step ①: file copy stays local until leave() (step ② grab + COFR).
+      return;
+    }
+  }
+
+  m_server->onGrabClipboard(info->m_id);
+  // Non-file still sends on copy so a Wayland server can offer while allowed locally.
   sendClipboard(info->m_id);
 }
 
