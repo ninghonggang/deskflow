@@ -360,6 +360,7 @@ private:
   void stopFileSender(BaseClientProxy *client);
   void stopAllFileSenders();
   void cleanupFileClipboardForClient(BaseClientProxy *client);
+  void updateLazyFileClipboard();
   void syncClipboardsWhenMouseIdle();
   void syncClipboardsBeforeInput();
   void syncClipboards();

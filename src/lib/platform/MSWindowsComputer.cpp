@@ -20,6 +20,7 @@
 #include "deskflow/App.h"
 #include "deskflow/ClientApp.h"
 #include "deskflow/Clipboard.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
 #include "deskflow/ipc/CoreIpc.h"
@@ -476,7 +477,8 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
     // Detect the empty snapshot here and re-read on this thread instead, by
     // which time delayed rendering has completed.
     const auto snapshotData = m_clipboardSnapshot->marshall();
-    if (snapshotData.size() > 4) {
+    if (snapshotData.size() > 4 ||
+        (deskflow::fileclip::lazyFileClipboard() && !m_clipboardFilePaths.empty())) {
       return Clipboard::copy(dst, m_clipboardSnapshot.get());
     }
     LOG_INFO("file clip: empty clipboard snapshot (seq=%u), re-reading synchronously",
@@ -1564,16 +1566,25 @@ void MSWindowsComputer::startClipboardRead()
       src.logUnreadableFormats();
 
       const DWORD seqAfter = GetClipboardSequenceNumber();
-      // Accept only a stable snapshot with at least one format. Retry while
-      // the source is still changing or while everything reads back empty.
-      if (copied && seqAfter == seqBefore && IClipboard::marshall(clipboard).size() > 4) {
+      // The lazy file clipboard deliberately leaves the file list out of the
+      // snapshot, so a pure file copy marshalls to an empty payload. Capture
+      // the paths (metadata only) separately so the offer can still be built
+      // from this snapshot.
+      std::vector<std::string> paths;
+      if (deskflow::fileclip::lazyFileClipboard() && src.has(IClipboard::Format::FileList)) {
+        paths = src.fileListPaths();
+      }
+      // Accept only a stable snapshot with at least one format (or offered
+      // files). Retry while the source is still changing or while everything
+      // reads back empty.
+      if (copied && seqAfter == seqBefore && (IClipboard::marshall(clipboard).size() > 4 || !paths.empty())) {
         // Record the sequence we actually captured so onClipboardRead()
         // accepts this snapshot instead of re-reading it as stale.
         m_readingSequenceNumber = seqAfter;
         captured = true;
         // Remember the copied file paths (metadata only) so a later offer can
         // be built and served without depending on the clipboard still holding them.
-        m_readingPaths = MSWindowsClipboard(window).fileListPaths();
+        m_readingPaths = std::move(paths);
       } else if (!copied && src.fileListTooLarge()) {
         // The files on the clipboard are over the sharing limit. Reading them
         // again would give the same answer, so stop retrying and keep them

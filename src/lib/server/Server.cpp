@@ -2092,7 +2092,32 @@ bool Server::addClient(BaseClientProxy *client)
   // tell primary client about the active sides
   m_primaryClient->reconfigure(getActivePrimarySides());
 
+  updateLazyFileClipboard();
   return true;
+}
+
+void Server::updateLazyFileClipboard()
+{
+  // The primary's clipboard is offered lazily while every peer understands
+  // protocol 1.9 offers. If any peer still needs the eager snapshot (files
+  // included), the primary must be able to read its file list again.
+  bool anyPeer = false;
+  bool allLazy = true;
+  for (const auto &[name, client] : m_clients) {
+    if (client == m_primaryClient) {
+      continue;
+    }
+    anyPeer = true;
+    if (!client->fileClipboardSupported()) {
+      allLazy = false;
+      break;
+    }
+  }
+  const bool lazy = anyPeer && allLazy;
+  if (lazy != deskflow::fileclip::lazyFileClipboard()) {
+    LOG_DEBUG("file clip: lazy file clipboard %s on the primary", lazy ? "enabled" : "disabled");
+    deskflow::fileclip::setLazyFileClipboard(lazy);
+  }
 }
 
 bool Server::removeClient(BaseClientProxy *client)
@@ -2115,6 +2140,7 @@ bool Server::removeClient(BaseClientProxy *client)
   m_clients.erase(getName(client));
   m_clientSet.erase(i);
 
+  updateLazyFileClipboard();
   return true;
 }
 
