@@ -87,8 +87,9 @@ fi
 
 if ! gui_running; then
   spawn_gui_detached
-else
-  log "GUI running but not listening — waiting for core"
+elif ! listening; then
+  log "GUI up but core not on 24800 — spawning fresh GUI (previous core may have exited)"
+  spawn_gui_detached
 fi
 
 for _ in $(seq 1 "$WAIT_SEC"); do
