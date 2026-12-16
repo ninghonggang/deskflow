@@ -1,6 +1,6 @@
 # 剪贴板文件「粘贴时才传输」设计（v2，调研修订稿）
 
-状态：**已确认，M0 完成、M1 核心模块完成（协议编解码/收发状态机/单测），M2–M5 进行中**
+状态：**已确认，M0–M5 全部落地（M0 原型、M1 协议+状态机、M2 文本/图片还原、M3 两端平台适配、M4 失败/取消/UI、M5 清理与文档），待在真机 Mac↔Windows 上验收 A1–A15 并回归**
 范围：macOS（主端 Server）↔ Windows（从端 Client）的**文件**剪贴板。
 前序提交：`de915b197`、`b06685d51`、`1d88ed971`、`67fb8931a`（`67fb8931a` 的“客户端 leave 即发送”将在本设计中撤销）。
 本文取代 v1 草稿；v1 中被否定的点（统一全格式 lazy、阻塞等时的线程模型未定）已修正。
@@ -279,6 +279,31 @@ stateDiagram-v2
 - **M3 两端平台适配**：按 M0 结论实现 macOS / Windows 目标端 provider；源端分块读盘 + 哈希。
 - **M4 联调与 UI**：IPC `clipboardFailed`、弹窗标红、状态栏提示、取消按钮路径；跑 A1–A15。
 - **M5 清理**：删除临时分支代码（`Server::syncClipboards` 对文件的 eager 推送、`Client::leave` 文件发送），保留旧协议回退。
+
+### 10.1 落地进度
+
+| 里程碑 | 状态 | 说明 |
+|---|---|---|
+| M0 原型 | ✅ | macOS provider 回调 + Windows 延迟呈现均已验证（见 §12.1/§12.2） |
+| M1 协议+状态机 | ✅ | `FileClipboard.h/.cpp` + `FileClipboardTests`（10 项） |
+| M2 文本/图片还原 | ✅ | `e4c288c86`：非文件剪贴板恢复原 eager 同步，不弹窗 |
+| M3 两端适配 | ✅ | `04521d305`/`d25d3394f`/`3b9d6cc2d`：1.9 全链路 + 平台惰性承诺；懒开关 `fileclip::setLazyFileClipboard`（Client 按 protocolMinor≥9 置位；Server `updateLazyFileClipboard` 仅当全部对端支持 1.9 才启用主端懒读） |
+| M4 失败/取消/UI | ✅ | 见 §10.2 |
+| M5 清理与文档 | ✅ | `67fb8931a` 的“客户端 leave 即发”已由 `e4c288c86` 回滚；当前无残留临时分支（旧协议回退保留）；本文件已同步 |
+
+### 10.2 M4 落地细节（失败、超时、取消）
+
+- **30 s 无进展超时**（`fileclip::kInactivityTimeoutSeconds`）：
+  - `Sender`：每发一块重臂一次性定时器；超时 `finish(false, Timeout, 取消=true)` → 发 `FCNL Timeout`；`pump` 还会检查 `fileclip::transferCancelSerial()`。
+  - `Receiver`：`stalledFor(30)` 基于 `m_lastActivity`（start/onChunk/onFinish 刷新）。
+  - 主端 Server：1 s 周期看门狗 `checkPrimaryReceiveTimeout`（`m_receiveWatchdogTimer`，有接收或发送任务时运行）判接收卡死 → 发 `FCNL Timeout` + `clipboardFailed(owner, receiving, timeout)`；`installPrimaryFilePromise` 的粘贴等待也改为按 `state->lastActivity` 判无进展而非绝对 30 s，大文件持续传输不会误超时。
+  - 客户端 `ServerProxy1_9::fetchFilePathsFor` 轮询同样按 `stalledFor(30)` 判。
+- **IPC 失败通道**：core → GUI
+  - `clipboardFailed = peer,direction,reason`，`direction ∈ {sending, receiving}`，`reason ∈ {source_unavailable, verify_failed, timeout, disconnected, superseded, cancelled, failed}`（`fileclip::cancelReasonToken` 统一映射 `CancelReason`）。
+  - `CoreProcess::clipboardFailed` → `MainWindow` → `ClipboardProgressDialog::failTransfer`（行变红 + 错误图标 + 失败文案，**不自动 5 s 关**；`cancelled` 走 `cancelTransfer` 直接移除该行）与 `StatusBar::showClipboardFailed`（状态栏警告图标 + tooltip，30 s）。
+- **取消路径**：弹窗在有活动任务时显示 `Cancel` 按钮 → `cancelRequested` → `CoreProcess::cancelClipboardTransfer()` → IPC `clipboardCancel` → `CoreIpcServer` 调 `fileclip::requestTransferCancel()`（原子计数）→ Server 看门狗 / 客户端粘贴轮询 / `Sender::pump` 检测到计数变化后以 `CancelReason::User` 中止并回 `FCNL User`，本机对应行按“已取消”收起并在状态栏提示。
+- **其他失败源**：源端读失败（`Source` 抛错）→ `Sender` 发 `FCNL SourceFailed`；接收端分块/摘要校验失败 → 回 `FCNL VerifyFailed` + 本机 `verify_failed`；对端断线 → `cleanupFileClipboardForClient` 对进行中的接收/发送报 `disconnected`；新复制/新抓取取代旧任务 → `superseded`。
+- **失败语义**：粘贴回调返回空路径集合，不发布半份文件；临时目录 `abort()` 清理。
 
 ---
 
