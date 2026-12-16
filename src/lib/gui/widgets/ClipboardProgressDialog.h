@@ -32,6 +32,8 @@ public:
 
   //! The local clipboard holds files that are still being read and packed.
   void showPreparing();
+  //! The read is over without a transfer (unchanged clipboard, refused, ...).
+  void cancelPreparing();
 
   //! A transfer between the two computers starts, advances or completes.
   void startTransfer(const QString &direction, qint64 total, const QString &peer);
@@ -73,6 +75,8 @@ private:
   static constexpr qint64 kMinVisibleBytes = 1024 * 1024;
   //! Packing a small file list finishes well within this, so it stays silent.
   static constexpr int kPrepareDelayMs = 300;
+  //! A read that never finishes must not leave the notice on screen for ever.
+  static constexpr int kPrepareTimeoutMs = 20000;
   static constexpr int kCloseDelayMs = 5000;
   //! Gap between the notice and the edge of the screen.
   static constexpr int kCornerMargin = 16;
@@ -81,6 +85,8 @@ private:
   Row m_receiving;
   QString m_sendingPeer;
   QString m_receivingPeer;
+  bool m_preparingPending = false;
   QTimer *m_prepareTimer = nullptr;
+  QTimer *m_prepareTimeout = nullptr;
   QTimer *m_closeTimer = nullptr;
 };

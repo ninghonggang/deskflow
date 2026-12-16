@@ -31,6 +31,7 @@ ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
           parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus
       },
       m_prepareTimer{new QTimer(this)},
+      m_prepareTimeout{new QTimer(this)},
       m_closeTimer{new QTimer(this)}
 {
   setWindowTitle(tr("File transfer"));
@@ -70,10 +71,27 @@ ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
 
   m_prepareTimer->setSingleShot(true);
   connect(m_prepareTimer, &QTimer::timeout, this, [this] {
-    if (m_sending.preparing) {
-      showWindow();
+    if (!m_preparingPending) {
+      return;
     }
+    m_preparingPending = false;
+    if (m_sending.active && !m_sending.done && !m_sending.preparing) {
+      // A transfer is already running; this read produced nothing to show.
+      return;
+    }
+    m_closeTimer->stop();
+    resetRow(m_sending);
+    m_sending.active = true;
+    m_sending.preparing = true;
+    m_sending.box->show();
+    m_sending.bar->setRange(0, 0);
+    updateTitle(m_sending);
+    showWindow();
+    m_prepareTimeout->start(kPrepareTimeoutMs);
   });
+
+  m_prepareTimeout->setSingleShot(true);
+  connect(m_prepareTimeout, &QTimer::timeout, this, [this] { cancelPreparing(); });
 
   m_closeTimer->setSingleShot(true);
   connect(m_closeTimer, &QTimer::timeout, this, [this] {
@@ -187,21 +205,24 @@ void ClipboardProgressDialog::showWindow()
 void ClipboardProgressDialog::showPreparing()
 {
   // Reading and packing the files happens before the transfer starts. Only
-  // show it when it takes a moment: a single small file packs instantly and
-  // must not flash a window.
-  m_closeTimer->stop();
-  if (m_sending.done || m_sending.preparing || !m_sending.active) {
-    resetRow(m_sending);
-    m_sending.active = true;
-    m_sending.preparing = true;
-    m_sending.box->show();
-    m_sending.bar->setRange(0, 0);
-    updateTitle(m_sending);
+  // show it when it takes a moment: a single small file packs instantly, and
+  // a read that ends up sending nothing (an unchanged clipboard, a refused
+  // one) is cancelled before this timer fires and leaves the window alone.
+  m_preparingPending = true;
+  m_prepareTimer->start(kPrepareDelayMs);
+}
+
+void ClipboardProgressDialog::cancelPreparing()
+{
+  m_preparingPending = false;
+  m_prepareTimer->stop();
+  m_prepareTimeout->stop();
+  if (!m_sending.preparing) {
+    return;
   }
-  if (isVisible()) {
-    showWindow();
-  } else {
-    m_prepareTimer->start(kPrepareDelayMs);
+  resetRow(m_sending);
+  if (!m_sending.active && !m_receiving.active) {
+    hide();
   }
 }
 
@@ -219,7 +240,9 @@ void ClipboardProgressDialog::startTransfer(const QString &direction, qint64 tot
     return;
   }
 
+  m_preparingPending = false;
   m_prepareTimer->stop();
+  m_prepareTimeout->stop();
   m_closeTimer->stop();
   resetRow(row);
   if (isSending(direction)) {
@@ -285,6 +308,7 @@ void ClipboardProgressDialog::finishTransfer(const QString &direction, const QSt
   Row &row = rowFor(direction);
   if (row.preparing) {
     // Preparing failed (or the files were refused): nothing was transferred.
+    m_prepareTimeout->stop();
     resetRow(row);
     if (!m_sending.active && !m_receiving.active) {
       hide();

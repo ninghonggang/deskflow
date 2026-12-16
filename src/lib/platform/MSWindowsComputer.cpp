@@ -22,6 +22,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/ipc/CoreIpc.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
@@ -1472,12 +1473,16 @@ void MSWindowsComputer::onClipboardRead()
   m_clipboardReader.join();
   if (MSWindowsClipboard::isOwnedByDeskflow()) {
     LOG_DEBUG("discarding clipboard read, %s wrote the clipboard since", kAppId);
+    // The read announced that it was preparing files, but it is discarded.
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
   } else if (m_readingRefused) {
     // The files are over the sharing limit and stayed local. Do not report a
     // grab: taking the clipboard would clear the peer's clipboard, only for
     // the copy to be refused.
     LOG_DEBUG("discarding clipboard read, files are over the sharing limit");
   } else if (GetClipboardSequenceNumber() != m_readingSequenceNumber) {
+    // A new read starts over; the next one announces its own preparing state.
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     startClipboardRead();
   } else {
     m_clipboardSnapshot = std::move(m_readingClipboard);

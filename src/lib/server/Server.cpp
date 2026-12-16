@@ -1461,6 +1461,8 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   // must not be read again and again.
   if (!sender->getClipboard(id, &clipboard.m_clipboard)) {
     LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (refused or unsupported)", getName(sender).c_str(), id);
+    // The read may have announced that it was preparing files; nothing will be sent.
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     return;
   }
 
@@ -1473,12 +1475,17 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
         QStringLiteral("clipboardOverLimit"),
         QStringLiteral("%1,%2").arg(data.size()).arg(m_maximumClipboardSize * 1024)
     );
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     return;
   }
 
   // ignore if data hasn't changed
   if (data == clipboard.m_clipboardData) {
     LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
+    // Every switch away from the primary reads and packs its clipboards again
+    // just to find them unchanged. The GUI was told files were being prepared,
+    // so tell it that nothing followed: otherwise the notice stays on screen.
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     return;
   }
 

@@ -700,6 +700,8 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
     }
   } else if (command == "clipboardPreparing") {
     Q_EMIT clipboardPreparing(args);
+  } else if (command == "clipboardPreparingCancelled") {
+    Q_EMIT clipboardPreparingCancelled();
   } else if (command == "clipboardProgress") {
     const auto direction = args.section(',', 0, 0);
     bool sentOk = false;

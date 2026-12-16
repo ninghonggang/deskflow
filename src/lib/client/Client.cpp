@@ -408,6 +408,8 @@ void Client::sendClipboard(ClipboardID id)
     // later real copy update the peer instead.
     if (data.size() <= 4) {
       LOG_DEBUG("skipping empty clipboard grab (0 formats)");
+      // The read may have announced that it was preparing files; nothing will be sent.
+      ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
       return;
     }
     if (data.size() >= m_maximumClipboardSize * 1024) {
@@ -418,6 +420,7 @@ void Client::sendClipboard(ClipboardID id)
           QStringLiteral("clipboardOverLimit"),
           QStringLiteral("%1,%2").arg(data.size()).arg(m_maximumClipboardSize * 1024)
       );
+      ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
       return;
     }
 
@@ -428,6 +431,9 @@ void Client::sendClipboard(ClipboardID id)
       m_sentClipboard[id] = true;
       m_dataClipboard[id] = data;
       m_server->onClipboardChanged(id, &clipboard);
+    } else {
+      // Preparing for a transfer that turns out not to change the clipboard.
+      ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     }
   }
 }

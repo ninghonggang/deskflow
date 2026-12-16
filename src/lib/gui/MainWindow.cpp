@@ -269,6 +269,9 @@ void MainWindow::connectSlots()
   connect(&m_coreProcess, &CoreProcess::clipboardPreparing, this, [this](const QString &) {
     m_clipboardProgress->showPreparing();
   });
+  connect(&m_coreProcess, &CoreProcess::clipboardPreparingCancelled, this, [this] {
+    m_clipboardProgress->cancelPreparing();
+  });
   connect(&m_coreProcess, &CoreProcess::clipboardSending, this, [this](qint64 bytes, const QString &peer) {
     m_clipboardProgress->startTransfer(QStringLiteral("sending"), bytes, peer);
   });
