@@ -115,6 +115,9 @@ public:
   bool canLeave() override;
   void leave() override;
   bool setClipboard(ClipboardID, const IClipboard *) override;
+  bool getClipboardFilePaths(ClipboardID, std::vector<std::string> &paths) const override;
+  bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch) override;
+  void clearFilePromise() override;
   void checkClipboards() override;
   void openScreensaver(bool notify) override;
   void closeScreensaver() override;
@@ -316,6 +319,13 @@ private:
   bool m_readingRefused = false;
   std::unique_ptr<Clipboard> m_clipboardSnapshot;
   DWORD m_snapshotSequenceNumber = 0;
+  //! Absolute paths of the files in the clipboard snapshot (no content read)
+  std::vector<std::string> m_clipboardFilePaths;
+  std::vector<std::string> m_readingPaths;
+  //! Lazy file offer: CF_HDROP is registered for delayed rendering
+  bool m_filePromiseActive = false;
+  FilePromiseFetch m_filePromiseFetch;
+  void onRenderFormat(UINT format);
 
   // one desk per desktop and a cond var to communicate with it
   MSWindowsDesks *m_desks = nullptr;

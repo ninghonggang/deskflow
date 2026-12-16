@@ -34,6 +34,8 @@
 #include "platform/OSXScreenSaver.h"
 
 #include <AppKit/NSEvent.h>
+#include <AppKit/NSPasteboard.h>
+#include <AppKit/NSPasteboardItem.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <dispatch/dispatch.h>
@@ -75,6 +77,53 @@ void setZeroSuppressionInterval();
 void avoidSupression();
 void logCursorVisibility();
 void avoidHesitatingCursor();
+
+namespace {
+
+struct OSXFilePromiseContext
+{
+  std::function<std::vector<std::string>(int)> fetch;
+};
+
+} // namespace
+
+// Retained on the main thread while the clipboard carries the offer.
+static NSMutableArray *s_filePromiseRetained = nil;
+static OSXFilePromiseContext *s_filePromiseContext = nullptr;
+
+@interface DeskflowFilePromiseItem : NSObject <NSPasteboardItemDataProvider>
+@property (nonatomic, assign) int itemIndex;
+@property (nonatomic, assign) OSXFilePromiseContext *context;
+@end
+
+@implementation DeskflowFilePromiseItem
+
+- (void)pasteboard:(NSPasteboard *)pasteboard
+                 item:(NSPasteboardItem *)item
+    provideDataForType:(NSPasteboardType)type
+{
+  (void)pasteboard;
+  if (![type isEqualToString:NSPasteboardTypeFileURL]) {
+    return;
+  }
+  if (self.context == nullptr || !self.context->fetch) {
+    return;
+  }
+  const auto paths = self.context->fetch(self.itemIndex);
+  if (paths.empty()) {
+    return;
+  }
+  NSString *path = [NSString stringWithUTF8String:paths.front().c_str()];
+  if (path == nil) {
+    return;
+  }
+  NSURL *url = [NSURL fileURLWithPath:path];
+  if (url != nil) {
+    [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
+  }
+}
+
+@end
 
 //
 // OSXComputer
@@ -852,6 +901,73 @@ bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
   return true;
 }
 
+bool OSXComputer::getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const
+{
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+  paths = m_pasteboard.fileListPaths();
+  return !paths.empty();
+}
+
+bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+{
+  auto *context = new OSXFilePromiseContext{std::move(fetch)};
+  std::vector<std::string> names = itemNames;
+  m_ignoreClipboardChange = true;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      if (s_filePromiseRetained == nil) {
+        s_filePromiseRetained = [[NSMutableArray alloc] init];
+      }
+      for (DeskflowFilePromiseItem *old in s_filePromiseRetained) {
+        old.context = nullptr;
+      }
+      [s_filePromiseRetained removeAllObjects];
+      if (s_filePromiseContext != nullptr) {
+        delete s_filePromiseContext;
+        s_filePromiseContext = nullptr;
+      }
+      s_filePromiseContext = context;
+
+      NSPasteboard *pb = [NSPasteboard generalPasteboard];
+      [pb clearContents];
+      NSMutableArray *items = [NSMutableArray array];
+      for (size_t i = 0; i < names.size(); ++i) {
+        NSPasteboardItem *pbItem = [[NSPasteboardItem alloc] init];
+        DeskflowFilePromiseItem *provider = [[DeskflowFilePromiseItem alloc] init];
+        provider.itemIndex = static_cast<int>(i);
+        provider.context = context;
+        [pbItem setDataProvider:provider forTypes:@[ NSPasteboardTypeFileURL ]];
+        [items addObject:pbItem];
+        [s_filePromiseRetained addObject:provider];
+      }
+      const BOOL ok = [pb writeObjects:items];
+      LOG_DEBUG("file promise: announced %zu item(s) on the pasteboard ok=%d", names.size(), ok ? 1 : 0);
+    }
+  });
+  LOG_DEBUG("file promise: scheduled offer with %zu item(s)", itemNames.size());
+  return true;
+}
+
+void OSXComputer::clearFilePromise()
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      if (s_filePromiseRetained != nil) {
+        for (DeskflowFilePromiseItem *old in s_filePromiseRetained) {
+          old.context = nullptr;
+        }
+        [s_filePromiseRetained removeAllObjects];
+      }
+      if (s_filePromiseContext != nullptr) {
+        delete s_filePromiseContext;
+        s_filePromiseContext = nullptr;
+      }
+    }
+  });
+}
+
 void OSXComputer::startClipboardPoll()
 {
   if (m_clipboardTimer != nullptr) {
@@ -876,6 +992,12 @@ void OSXComputer::checkClipboards()
 {
   LOG_VERBOSE("checking clipboard");
   if (!m_pasteboard.synchronize()) {
+    return;
+  }
+  if (m_ignoreClipboardChange) {
+    // The pasteboard changed because we wrote a file offer placeholder ourselves.
+    m_ignoreClipboardChange = false;
+    LOG_DEBUG("file clip: pasteboard now carries our file offer, not a new copy");
     return;
   }
   // An oversized file list cannot be shared. Do not claim the clipboard for

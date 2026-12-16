@@ -56,6 +56,25 @@ public:
   {
   }
 
+  //! True when the peer speaks protocol 1.9 file clipboard offers.
+  virtual bool fileClipboardSupported() const
+  {
+    return false;
+  }
+
+  //! Announce a lazy file clipboard offer (protocol 1.9).
+  virtual void sendFileClipboardOffer(ClipboardID, uint32_t, const std::string &)
+  {
+  }
+  //! Ask the peer to stream the files of the offer (protocol 1.9).
+  virtual void sendFileClipboardFetch(ClipboardID, uint32_t)
+  {
+  }
+  //! Cancel/failed notice for a file transfer (protocol 1.9).
+  virtual void sendFileClipboardCancel(ClipboardID, uint32_t, uint8_t)
+  {
+  }
+
   //@}
 
   // IComputer

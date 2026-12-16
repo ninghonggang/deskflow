@@ -15,6 +15,10 @@
 #include "deskflow/ISecondaryComputer.h"
 #include "deskflow/OptionTypes.h"
 
+#include <functional>
+#include <string>
+#include <vector>
+
 class IClipboard;
 
 //! Computer interface
@@ -134,6 +138,33 @@ public:
   alternative on other platforms
   */
   virtual std::string getSecureInputApp() const = 0;
+
+  //! Absolute paths of the files currently on the clipboard, without reading their contents.
+  virtual bool getClipboardFilePaths(ClipboardID, std::vector<std::string> &) const
+  {
+    return false;
+  }
+
+  //! Installs a lazy file offer on this computer's clipboard (protocol 1.9).
+  /*!
+  The platform writes a placeholder that the OS resolves when the user pastes.
+  At that moment \p fetch is called with an item index (0-based) and must
+  return the absolute local path of that staged item, or an empty vector when
+  the transfer failed. The call blocks until the file is available.
+  Returns false when the platform does not support lazy offers.
+  */
+  using FilePromiseFetch = std::function<std::vector<std::string>(int)>;
+  virtual bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+  {
+    (void)itemNames;
+    (void)fetch;
+    return false;
+  }
+
+  //! Removes any lazy file offer from this computer's clipboard.
+  virtual void clearFilePromise()
+  {
+  }
 
   //@}
   //! @name accessors

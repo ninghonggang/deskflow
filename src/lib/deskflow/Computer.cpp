@@ -214,6 +214,21 @@ void Computer::grabClipboard(ClipboardID id)
   m_computer->setClipboard(id, nullptr);
 }
 
+bool Computer::getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const
+{
+  return m_computer->getClipboardFilePaths(id, paths);
+}
+
+bool Computer::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+{
+  return m_computer->setFilePromise(itemNames, std::move(fetch));
+}
+
+void Computer::clearFilePromise()
+{
+  m_computer->clearFilePromise();
+}
+
 void Computer::screensaver(bool) const
 {
   // do nothing

@@ -13,6 +13,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <QByteArray>
 
@@ -142,6 +143,17 @@ public:
   The files are measured without reading them, so this is cheap even for a
   very large file list. Zero when the clipboard offers no files.
   */
+  //! Absolute paths of the copied files, without reading their contents.
+  /*!
+  Returns an empty list when the clipboard holds no file list. This only lists
+  the dragged items (measure/lstat), so an offer can be built without touching
+  file contents.
+  */
+  virtual std::vector<std::string> fileListPaths() const
+  {
+    return {};
+  }
+
   virtual uint64_t fileListSize() const
   {
     return 0;

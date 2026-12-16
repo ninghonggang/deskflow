@@ -13,7 +13,9 @@
 #include "deskflow/MouseTypes.h"
 #include "deskflow/OptionTypes.h"
 
+#include <functional>
 #include <string>
+#include <vector>
 
 class IClipboard;
 class IPlatformComputer;
@@ -96,6 +98,14 @@ public:
   Grabs (i.e. take ownership of) the system clipboard.
   */
   void grabClipboard(ClipboardID);
+
+  //! Absolute paths of the files on the clipboard (no content read).
+  bool getClipboardFilePaths(ClipboardID, std::vector<std::string> &paths) const;
+
+  //! Install/remove a lazy file offer (protocol 1.9).
+  using FilePromiseFetch = std::function<std::vector<std::string>(int)>;
+  bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch);
+  void clearFilePromise();
 
   //! Activate/deactivate computer saver
   /*!

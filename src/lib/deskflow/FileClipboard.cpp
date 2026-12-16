@@ -6,15 +6,32 @@
 
 #include "deskflow/FileClipboard.h"
 
+#include "base/Event.h"
+#include "base/IEventQueue.h"
 #include "base/Log.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
 #include "io/IStream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 namespace deskflow::fileclip {
+
+namespace {
+std::atomic<bool> s_lazyFileClipboard{false};
+}
+
+void setLazyFileClipboard(bool enabled)
+{
+  s_lazyFileClipboard.store(enabled);
+}
+
+bool lazyFileClipboard()
+{
+  return s_lazyFileClipboard.load();
+}
 
 std::string encodeDescriptor(const filedrag::Manifest &manifest)
 {
@@ -223,8 +240,7 @@ std::vector<std::string> Sink::stagedItems() const
   const auto &entries = m_writer.manifest().entries;
   for (size_t i = 0; i < entries.size(); ++i) {
     if (entries[i].path.find('/') == std::string::npos) {
-      const auto path = m_writer.entryPath(static_cast<uint32_t>(i)).u8string();
-      items.emplace_back(reinterpret_cast<const char *>(path.data()), path.size());
+      items.push_back(filedrag::utf8FromPath(m_writer.entryPath(static_cast<uint32_t>(i))));
     }
   }
   return items;
@@ -239,6 +255,218 @@ void Sink::abort()
 {
   m_open = false;
   m_writer.discard();
+}
+
+
+std::filesystem::path clipboardStagingRoot()
+{
+  return filedrag::defaultStagingRoot() / "Clipboard";
+}
+
+//
+// Receiver
+//
+
+namespace {
+std::atomic<uint32_t> s_nextTransferId{1};
+}
+
+bool Receiver::start(ClipboardID id, uint32_t seq, const filedrag::Manifest &manifest)
+{
+  reset();
+  m_id = id;
+  m_seq = seq;
+  const uint32_t transferId = s_nextTransferId.fetch_add(1);
+  m_sink = std::make_unique<Sink>(clipboardStagingRoot(), transferId, manifest);
+  if (!m_sink->open()) {
+    LOG_ERR("file clipboard: cannot open staging folder for transfer %u", transferId);
+    m_sink.reset();
+    m_failed = true;
+    return false;
+  }
+  LOG_INFO(
+      "file clipboard: receiving id=%d seq=%u files=%u bytes=%llu", static_cast<int>(id), seq, m_sink->fileCount(),
+      static_cast<unsigned long long>(m_sink->expectedBytes())
+  );
+  return true;
+}
+
+uint64_t Receiver::received() const
+{
+  return m_sink ? m_sink->receivedBytes() : 0;
+}
+
+uint64_t Receiver::total() const
+{
+  return m_sink ? m_sink->expectedBytes() : 0;
+}
+
+bool Receiver::onChunk(uint32_t entryIndex, uint64_t offset, const std::string &data)
+{
+  if (!active()) {
+    return false;
+  }
+  if (!m_sink->onChunk(entryIndex, offset, data)) {
+    LOG_WARN(
+        "file clipboard: rejected chunk entry=%u offset=%llu len=%zu", entryIndex, (unsigned long long)offset,
+        data.size()
+    );
+    m_failed = true;
+    return false;
+  }
+  return true;
+}
+
+bool Receiver::onFinish(uint32_t entryIndex, const std::string &digest)
+{
+  if (!active()) {
+    return false;
+  }
+  if (!m_sink->onFinish(entryIndex, digest)) {
+    LOG_WARN("file clipboard: rejected finish of entry %u", entryIndex);
+    m_failed = true;
+    return false;
+  }
+  if (m_sink->complete()) {
+    m_sink->keep();
+    m_staged = m_sink->stagedItems();
+    m_done = true;
+    LOG_INFO(
+        "file clipboard: received %u file(s), %llu bytes in %zu item(s)", m_sink->fileCount(),
+        static_cast<unsigned long long>(m_sink->receivedBytes()), m_staged.size()
+    );
+  }
+  return true;
+}
+
+void Receiver::abort()
+{
+  if (m_sink) {
+    m_sink->abort();
+  }
+  m_sink.reset();
+  m_staged.clear();
+  m_done = false;
+  m_failed = true;
+}
+
+void Receiver::reset()
+{
+  if (m_sink && !m_done) {
+    m_sink->abort();
+  }
+  m_sink.reset();
+  m_staged.clear();
+  m_done = false;
+  m_failed = false;
+  m_id = 0;
+  m_seq = 0;
+}
+
+//
+// Sender
+//
+
+Sender::Sender(
+    IEventQueue *events, deskflow::IStream *stream, ClipboardID id, uint32_t seq, std::vector<std::string> paths
+)
+    : m_events(events),
+      m_stream(stream),
+      m_id(id),
+      m_seq(seq),
+      m_paths(std::move(paths))
+{
+}
+
+Sender::~Sender()
+{
+  if (m_handlersInstalled) {
+    m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
+    m_handlersInstalled = false;
+  }
+}
+
+bool Sender::start()
+{
+  try {
+    m_source = std::make_unique<Source>(m_paths);
+  } catch (const std::exception &e) {
+    LOG_WARN("file clipboard: cannot prepare source: %s", e.what());
+    return false;
+  }
+  if (m_source->manifest().entries.empty()) {
+    LOG_WARN("file clipboard: nothing to send for id=%d", static_cast<int>(m_id));
+    return false;
+  }
+  m_total = m_source->totalSize();
+  m_sent = 0;
+  m_streamTarget = m_stream->getEventTarget();
+  m_events->addHandler(EventTypes::StreamOutputFlushed, m_streamTarget, [this](const auto &) { pump(); });
+  m_handlersInstalled = true;
+  m_active = true;
+  LOG_INFO(
+      "file clipboard: sending id=%d seq=%u files=%zu bytes=%llu", static_cast<int>(m_id), m_seq,
+      m_source->manifest().fileCount(), static_cast<unsigned long long>(m_total)
+  );
+  pump();
+  return true;
+}
+
+void Sender::pump()
+{
+  if (!m_active) {
+    return;
+  }
+  try {
+    auto chunk = m_source->next();
+    if (!chunk) {
+      finish(true, false);
+      return;
+    }
+    sendChunk(m_stream, m_id, m_seq, chunk->entryIndex, chunk->offset, chunk->data);
+    m_sent += chunk->data.size();
+    if (chunk->fileEnd) {
+      sendFinish(m_stream, m_id, m_seq, chunk->entryIndex, m_source->digest(chunk->entryIndex));
+    }
+    if (m_progress) {
+      m_progress(m_sent, m_total);
+    }
+  } catch (const std::exception &e) {
+    LOG_WARN("file clipboard: source failed for id=%d: %s", static_cast<int>(m_id), e.what());
+    finish(false, true);
+  }
+}
+
+void Sender::stop()
+{
+  if (m_active) {
+    finish(false, true);
+  }
+}
+
+void Sender::finish(bool ok, bool cancel)
+{
+  if (!m_active && m_handlersInstalled == false) {
+    return;
+  }
+  m_active = false;
+  if (m_handlersInstalled) {
+    m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
+    m_handlersInstalled = false;
+  }
+  if (cancel) {
+    try {
+      sendCancel(m_stream, m_id, m_seq, CancelReason::User);
+    } catch (...) {
+      LOG_DEBUG("file clipboard: could not send cancel (stream closed)");
+    }
+  }
+  m_source.reset();
+  auto done = std::move(m_done);
+  m_done = nullptr;
+  if (done) {
+    done(ok);
+  }
 }
 
 } // namespace deskflow::fileclip

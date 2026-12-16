@@ -17,7 +17,9 @@
 #include "net/NetworkAddress.h"
 
 #include <climits>
+#include <functional>
 #include <string>
+#include <vector>
 
 class Event;
 class EventQueueTimer;
@@ -163,6 +165,35 @@ public:
   }
   size_t getMaximumClipboardReceiveSizeBytes() const;
 
+  //! True when the server understands lazy file clipboard offers (protocol 1.9).
+  bool serverSupportsFileClipboard() const
+  {
+    return m_serverFileClipboard;
+  }
+  //! Source paths captured when this client advertised a file offer.
+  const std::vector<std::string> &fileOfferPaths(ClipboardID id) const
+  {
+    return m_fileOfferPaths[id];
+  }
+  //! Sequence number of the last file offer advertised for clipboard \p id.
+  uint32_t fileOfferSeq(ClipboardID id) const
+  {
+    return m_fileOfferSeq[id];
+  }
+  //! Forget the local file offer of clipboard \p id (new copy or disconnect).
+  void clearFileOffer(ClipboardID id)
+  {
+    m_fileOfferPaths[id].clear();
+    m_fileOfferDescriptor[id].clear();
+    m_fileOfferSeq[id] = 0;
+  }
+  //! Absolute paths of the files currently on this computer's clipboard.
+  bool getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const;
+  //! Install/remove a lazy file offer from the server on this computer's clipboard.
+  using FilePromiseFetch = std::function<std::vector<std::string>(int)>;
+  bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch);
+  void clearFilePromise();
+
   //@}
 
   // IComputer overrides
@@ -235,6 +266,14 @@ private:
   bool m_sentClipboard[kClipboardEnd];
   IClipboard::Time m_timeClipboard[kClipboardEnd];
   std::string m_dataClipboard[kClipboardEnd];
+  //! Server understands lazy file clipboard offers (protocol 1.9).
+  bool m_serverFileClipboard = false;
+  //! Source paths captured when this client advertised a file offer.
+  std::vector<std::string> m_fileOfferPaths[kClipboardEnd];
+  //! Descriptor of the last file offer sent for each clipboard.
+  std::string m_fileOfferDescriptor[kClipboardEnd];
+  //! Sequence number of the last file offer sent for each clipboard.
+  uint32_t m_fileOfferSeq[kClipboardEnd] = {};
   IEventQueue *m_events = nullptr;
   bool m_useSecureNetwork = false;
   bool m_enableClipboard = true;

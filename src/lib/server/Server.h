@@ -13,13 +13,18 @@
 #include "common/NetworkProtocol.h"
 #include "deskflow/Clipboard.h"
 #include "deskflow/ClipboardTypes.h"
+#include "deskflow/FileDrag.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/MouseTypes.h"
 #include "server/Config.h"
 
 #include <climits>
+#include <condition_variable>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 
 #include <QElapsedTimer>
@@ -34,6 +39,10 @@ class Computer;
 class IEventQueue;
 class Thread;
 class ClientListener;
+namespace deskflow::fileclip {
+class Receiver;
+class Sender;
+}
 
 //! Deskflow server
 /*!
@@ -202,6 +211,19 @@ public:
   void sendConnectedClientsIpc() const;
   size_t getMaximumClipboardSizeBytes() const;
 
+  //! Protocol 1.9 file clipboard: a client advertises the files it owns (metadata only).
+  void onFileClipboardOffer(BaseClientProxy *sender, ClipboardID id, uint32_t seq, const std::string &descriptor);
+  //! A client pasted: stream the offered files to it (when the primary owns them).
+  void onFileClipboardFetch(BaseClientProxy *client, ClipboardID id, uint32_t seq);
+  void onFileClipboardChunk(
+      BaseClientProxy *client, ClipboardID id, uint32_t seq, uint32_t entryIndex, uint64_t offset,
+      const std::string &data
+  );
+  void onFileClipboardFinish(
+      BaseClientProxy *client, ClipboardID id, uint32_t seq, uint32_t entryIndex, const std::string &digest
+  );
+  void onFileClipboardCancel(BaseClientProxy *client, ClipboardID id, uint32_t seq, uint8_t reason);
+
   //@}
 
 private:
@@ -328,6 +350,16 @@ private:
 
   // event processing
   void onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum);
+
+  // protocol 1.9 file clipboard helpers
+  bool handlePrimaryFileOffer(ClipboardID id, uint32_t seqNum, const std::vector<std::string> &paths);
+  void installPrimaryFilePromise(ClipboardID id);
+  void handleFileFetchRequest(const Event &event);
+  void failPrimaryReceive();
+  void resetFileOffer(ClipboardID id);
+  void stopFileSender(BaseClientProxy *client);
+  void stopAllFileSenders();
+  void cleanupFileClipboardForClient(BaseClientProxy *client);
   void syncClipboardsWhenMouseIdle();
   void syncClipboardsBeforeInput();
   void syncClipboards();
@@ -366,6 +398,19 @@ private:
   void forceLeaveClient(const BaseClientProxy *client);
 
 private:
+  //! Metadata of a file clipboard offer (protocol 1.9): no file contents.
+  class FileOffer
+  {
+  public:
+    bool m_active = false;
+    std::string m_descriptor;
+    deskflow::filedrag::Manifest m_manifest;
+    //! Local paths when the primary owns the files (empty for a client's offer).
+    std::vector<std::string> m_paths;
+    //! Top-level item names, in manifest order.
+    std::vector<std::string> m_itemNames;
+  };
+
   class ClipboardInfo
   {
   public:
@@ -376,6 +421,30 @@ private:
     std::string m_clipboardData;
     std::string m_clipboardOwner;
     uint32_t m_clipboardSeqNum = 0;
+    FileOffer m_fileOffer;
+    //! Last client the offer was sent to and its sequence (avoid re-sending on every input).
+    BaseClientProxy *m_fileOfferSentTo = nullptr;
+    uint32_t m_fileOfferSentSeq = 0;
+  };
+
+  //! State shared with the paste callback of the primary computer (another thread).
+  struct FileFetchState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    ClipboardID id = 0;
+    uint32_t seq = 0;
+    bool finished = false;
+    bool ok = false;
+    std::vector<std::string> paths;
+  };
+
+  struct FileFetchRequest
+  {
+    ClipboardID id = 0;
+    uint32_t seq = 0;
+    int itemIndex = -1;
+    std::shared_ptr<FileFetchState> state;
   };
   // Order suggested by clang
 
@@ -424,6 +493,17 @@ private:
 
   // clipboard cache
   ClipboardInfo m_clipboards[kClipboardEnd];
+
+  // protocol 1.9 file clipboard transfers
+  std::unique_ptr<deskflow::fileclip::Receiver> m_primaryReceiver;
+  ClipboardID m_primaryReceiveId = 0;
+  uint32_t m_primaryReceiveSeq = 0;
+  std::shared_ptr<FileFetchState> m_primaryReceiveState;
+  std::mutex m_primaryFetchMutex;
+  std::shared_ptr<FileFetchState> m_primaryFetch;
+  ClipboardID m_primaryPromiseId = 0;
+  uint32_t m_primaryPromiseSeq = 0;
+  std::map<BaseClientProxy *, std::unique_ptr<deskflow::fileclip::Sender>> m_fileSenders;
 
   // used in hello message sent to the client
   NetworkProtocol m_protocol = NetworkProtocol::Barrier;

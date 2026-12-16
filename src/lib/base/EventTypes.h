@@ -154,6 +154,10 @@ enum class EventTypes : uint32_t
   /// This event is sent when the computer has been switched to a client.
   ServerComputerSwitched,
 
+  /** File clipboard (1.9): the paste callback asks the event thread to start a
+      fetch. The data is a pointer to Server::FileFetchRequest. */
+  ServerFileFetchRequest,
+
   ServerAppReloadConfig,
   ServerAppForceReconnect,
   ServerAppResetServer,

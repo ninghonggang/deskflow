@@ -10,6 +10,7 @@
 #include "arch/ArchException.h"
 #include "base/Log.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "platform/OSXClipboardBMPConverter.h"
 #include "platform/OSXClipboardHTMLConverter.h"
@@ -294,6 +295,10 @@ std::string OSXClipboard::get(Format format) const
     return {};
 
   if (format == IClipboard::Format::FileList) {
+    if (deskflow::fileclip::lazyFileClipboard()) {
+      // The peer takes files by paste-time fetch; do not read them here.
+      return {};
+    }
     const auto paths = readFileURLs(m_pboard);
     if (paths.empty())
       return {};
@@ -324,6 +329,13 @@ std::string OSXClipboard::get(Format format) const
     LOG_DEBUG("unable to find converter for data");
   }
   return data;
+}
+
+std::vector<std::string> OSXClipboard::fileListPaths() const
+{
+  if (m_pboard == nullptr)
+    return {};
+  return readFileURLs(m_pboard);
 }
 
 uint64_t OSXClipboard::fileListSize() const

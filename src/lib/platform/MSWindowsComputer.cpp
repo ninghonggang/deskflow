@@ -75,6 +75,38 @@
 #define PBT_APMRESUMEAUTOMATIC 0x0012
 #endif
 
+namespace {
+
+// Build a CF_HDROP handle from local paths (used for delayed rendering).
+HANDLE makeComputerDropFiles(const std::vector<std::string> &paths)
+{
+  std::wstring payload;
+  for (const auto &path : paths) {
+    payload += QString::fromStdString(path).toStdWString();
+    payload += L'\0';
+  }
+  payload += L'\0';
+
+  const SIZE_T bytes = sizeof(DROPFILES) + payload.size() * sizeof(wchar_t);
+  HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, bytes);
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  auto *drop = static_cast<DROPFILES *>(GlobalLock(handle));
+  if (drop == nullptr) {
+    GlobalFree(handle);
+    return nullptr;
+  }
+  ZeroMemory(drop, bytes);
+  drop->pFiles = sizeof(DROPFILES);
+  drop->fWide = TRUE;
+  std::memcpy(reinterpret_cast<char *>(drop) + sizeof(DROPFILES), payload.data(), payload.size() * sizeof(wchar_t));
+  GlobalUnlock(handle);
+  return handle;
+}
+
+} // namespace
+
 //
 // MSWindowsComputer
 //
@@ -332,6 +364,10 @@ bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
     return true;
   }
 
+  // Writing the clipboard replaces any lazy file offer we installed.
+  m_filePromiseActive = false;
+  m_filePromiseFetch = nullptr;
+
   MSWindowsClipboard dst(m_window);
   if (src != nullptr) {
     // save clipboard data
@@ -451,6 +487,76 @@ bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
   const bool copied = Clipboard::copy(dst, &src);
   src.logUnreadableFormats();
   return copied;
+}
+
+bool MSWindowsComputer::getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const
+{
+  if (id != kClipboardClipboard) {
+    return false;
+  }
+  if (m_clipboardSnapshot && m_snapshotSequenceNumber == GetClipboardSequenceNumber() &&
+      !m_clipboardFilePaths.empty()) {
+    paths = m_clipboardFilePaths;
+    return true;
+  }
+  MSWindowsClipboard src(m_window);
+  paths = src.fileListPaths();
+  return !paths.empty();
+}
+
+bool MSWindowsComputer::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+{
+  (void)itemNames;
+  if (!OpenClipboard(m_window)) {
+    LOG_WARN("file promise: cannot open clipboard (error=%lu)", GetLastError());
+    return false;
+  }
+  EmptyClipboard();
+  const HANDLE delayed = SetClipboardData(CF_HDROP, nullptr);
+  CloseClipboard();
+  const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+  LOG_DEBUG(
+      "file promise: registered delayed CF_HDROP (ret=%p, available=%d, error=%lu)", delayed, available ? 1 : 0,
+      GetLastError()
+  );
+  m_filePromiseFetch = std::move(fetch);
+  m_filePromiseActive = true;
+  m_ownClipboard = true;
+  m_clipboardSequenceNumber = GetClipboardSequenceNumber();
+  m_clipboardSnapshot.reset();
+  m_clipboardFilePaths.clear();
+  return available;
+}
+
+void MSWindowsComputer::clearFilePromise()
+{
+  m_filePromiseActive = false;
+  m_filePromiseFetch = nullptr;
+}
+
+void MSWindowsComputer::onRenderFormat(UINT format)
+{
+  LOG_DEBUG("file promise: WM_RENDERFORMAT format=%u active=%d", format, m_filePromiseActive ? 1 : 0);
+  if (format != CF_HDROP) {
+    return;
+  }
+  std::vector<std::string> paths;
+  if (m_filePromiseActive && m_filePromiseFetch) {
+    paths = m_filePromiseFetch(-1);
+  }
+  if (paths.empty()) {
+    LOG_WARN("file promise: no staged files available when the paste asked for them");
+  }
+  HANDLE handle = makeComputerDropFiles(paths);
+  if (handle != nullptr) {
+    const HANDLE result = SetClipboardData(CF_HDROP, handle);
+    LOG_DEBUG("file promise: rendered %zu file(s), SetClipboardData=%p error=%lu", paths.size(), result, GetLastError());
+    if (result == nullptr) {
+      GlobalFree(handle);
+    }
+  }
+  m_filePromiseActive = false;
+  m_filePromiseFetch = nullptr;
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -964,6 +1070,23 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
 {
   switch (msg) {
 
+  case WM_RENDERFORMAT:
+    onRenderFormat(static_cast<UINT>(wParam));
+    *result = 0;
+    return true;
+
+  case WM_RENDERALLFORMATS:
+    // Shutdown/exit path: never wait for the peer here.
+    LOG_DEBUG("file promise: WM_RENDERALLFORMATS (leaving clipboard without waiting)");
+    *result = 0;
+    return true;
+
+  case WM_DESTROYCLIPBOARD:
+    m_filePromiseActive = false;
+    m_filePromiseFetch = nullptr;
+    *result = 0;
+    return true;
+
   case WM_CLIPBOARDUPDATE: {
     DWORD clipboardSequenceNumber = GetClipboardSequenceNumber();
     LOG_DEBUG("clipboard update: sequence number %d, current %d", clipboardSequenceNumber, m_clipboardSequenceNumber);
@@ -1382,6 +1505,9 @@ void MSWindowsComputer::onClipboardChange()
   // now notify client that somebody changed the clipboard (unless
   // we're the owner).
   if (!MSWindowsClipboard::isOwnedByDeskflow()) {
+    // Another application replaced the clipboard: any lazy file offer is gone.
+    m_filePromiseActive = false;
+    m_filePromiseFetch = nullptr;
     if (m_ownClipboard) {
       LOG_DEBUG("clipboard changed: lost ownership");
     } else {
@@ -1445,6 +1571,9 @@ void MSWindowsComputer::startClipboardRead()
         // accepts this snapshot instead of re-reading it as stale.
         m_readingSequenceNumber = seqAfter;
         captured = true;
+        // Remember the copied file paths (metadata only) so a later offer can
+        // be built and served without depending on the clipboard still holding them.
+        m_readingPaths = MSWindowsClipboard(window).fileListPaths();
       } else if (!copied && src.fileListTooLarge()) {
         // The files on the clipboard are over the sharing limit. Reading them
         // again would give the same answer, so stop retrying and keep them
@@ -1482,11 +1611,14 @@ void MSWindowsComputer::onClipboardRead()
     LOG_DEBUG("discarding clipboard read, files are over the sharing limit");
   } else if (GetClipboardSequenceNumber() != m_readingSequenceNumber) {
     // A new read starts over; the next one announces its own preparing state.
+    m_readingPaths.clear();
     ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
     startClipboardRead();
   } else {
     m_clipboardSnapshot = std::move(m_readingClipboard);
     m_snapshotSequenceNumber = m_readingSequenceNumber;
+    m_clipboardFilePaths = std::move(m_readingPaths);
+    m_readingPaths.clear();
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
   }
 }

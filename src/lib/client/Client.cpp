@@ -14,12 +14,14 @@
 #include "client/ServerProxy.h"
 #include "client/ServerProxy1_7.h"
 #include "client/ServerProxy1_8.h"
+#include "client/ServerProxy1_9.h"
 #include "common/NetworkProtocol.h"
 #include "common/Settings.h"
 #include "deskflow/Clipboard.h"
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
@@ -206,6 +208,21 @@ bool Client::getClipboard(ClipboardID id, IClipboard *clipboard) const
   return m_computer->getClipboard(id, clipboard);
 }
 
+bool Client::getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const
+{
+  return m_computer->getClipboardFilePaths(id, paths);
+}
+
+bool Client::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+{
+  return m_computer->setFilePromise(itemNames, std::move(fetch));
+}
+
+void Client::clearFilePromise()
+{
+  m_computer->clearFilePromise();
+}
+
 void Client::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
 {
   m_computer->getShape(x, y, w, h);
@@ -389,6 +406,46 @@ void Client::sendClipboard(ClipboardID id)
   assert(m_computer != nullptr);
   assert(m_server != nullptr);
 
+  // Protocol 1.9 peers take files by paste-time fetch: only advertise the
+  // metadata here, never read or send the contents now.
+  if (m_serverFileClipboard && m_enableClipboard) {
+    std::vector<std::string> paths;
+    if (m_computer->getClipboardFilePaths(id, paths)) {
+      const auto manifest = deskflow::fileclip::manifestFromPaths(paths);
+      if (manifest) {
+        const uint64_t total = manifest->totalSize();
+        const uint64_t limit = static_cast<uint64_t>(m_maximumClipboardSize) * 1024;
+        if (total >= limit) {
+          LOG_WARN(
+              "file clip: not offering files, size: %llu, limit: %llu", static_cast<unsigned long long>(total),
+              static_cast<unsigned long long>(limit)
+          );
+          ipcSendToClient(
+              QStringLiteral("clipboardOverLimit"),
+              QStringLiteral("%1,%2").arg(static_cast<qint64>(total)).arg(static_cast<qint64>(limit))
+          );
+          ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
+          return;
+        }
+        const std::string descriptor = deskflow::fileclip::encodeDescriptor(*manifest);
+        const uint32_t seq = m_server->clipboardSequence();
+        if (m_server->onFileOffer(id, seq, descriptor)) {
+          m_fileOfferPaths[id] = std::move(paths);
+          m_fileOfferDescriptor[id] = descriptor;
+          m_fileOfferSeq[id] = seq;
+          m_sentClipboard[id] = true;
+          m_dataClipboard[id] = descriptor;
+          m_timeClipboard[id] = 1;
+          LOG_INFO(
+              "file clip: offered %u file(s), %llu byte(s), seq=%u", manifest->fileCount(),
+              static_cast<unsigned long long>(total), seq
+          );
+          return;
+        }
+      }
+    }
+  }
+
   // get clipboard data.  set the clipboard time to the last
   // clipboard time before getting the data from the computer
   // as the computer may detect an unchanged clipboard and
@@ -512,10 +569,15 @@ bool Client::setupComputer(int16_t protocolMinor)
   case 8:
     m_server = new ServerProxy1_8(this, m_stream, m_events);
     break;
+  case 9:
+    m_server = new ServerProxy1_9(this, m_stream, m_events);
+    break;
   default:
     break;
   }
 
+  m_serverFileClipboard = protocolMinor >= 9;
+  deskflow::fileclip::setLazyFileClipboard(m_serverFileClipboard);
   if (m_server != nullptr) {
     m_events->addHandler(EventTypes::ComputerShapeChanged, getEventTarget(), [this](const auto &) {
       handleShapeChanged();
@@ -569,6 +631,12 @@ void Client::cleanupConnection()
 void Client::cleanupComputer()
 {
   if (m_server != nullptr) {
+    clearFilePromise();
+    m_serverFileClipboard = false;
+    deskflow::fileclip::setLazyFileClipboard(false);
+    for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+      clearFileOffer(id);
+    }
     if (m_ready) {
       m_computer->disable();
       m_ready = false;

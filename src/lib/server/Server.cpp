@@ -14,6 +14,7 @@
 #include "deskflow/Computer.h"
 #include "deskflow/DeskflowException.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/IPlatformComputer.h"
 #include "deskflow/OptionTypes.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -29,10 +30,17 @@
 #ifdef _WIN32
 #include <array>
 #endif
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <thread>
+
+#if defined(__APPLE__)
+#include <QCoreApplication>
+#include <QEventLoop>
+#endif
 
 using namespace deskflow::server;
 
@@ -113,6 +121,9 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
   m_events->addHandler(EventTypes::ServerLockCursorToComputer, m_inputFilter, [this](const auto &e) {
     handleLockCursorToComputerEvent(e);
   });
+  m_events->addHandler(EventTypes::ServerFileFetchRequest, this, [this](const auto &e) {
+    handleFileFetchRequest(e);
+  });
   m_events->addHandler(EventTypes::PrimaryComputerFakeInputBegin, m_inputFilter, [this](const auto &) {
     m_primaryClient->fakeInputBegin();
   });
@@ -168,6 +179,12 @@ Server::~Server()
   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
   m_events->removeHandler(Timer, this);
   stopSwitch();
+  stopAllFileSenders();
+  m_primaryClient->clearFilePromise();
+  if (m_primaryReceiver) {
+    m_primaryReceiver->abort();
+    m_primaryReceiver.reset();
+  }
   if (m_clipboardSyncTimer != nullptr) {
     m_events->removeHandler(Timer, m_clipboardSyncTimer);
     m_events->deleteTimer(m_clipboardSyncTimer);
@@ -1195,6 +1212,21 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     clipboard.m_clipboard.close();
   }
   clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+  // A new grab supersedes any file offer this clipboard had.
+  clipboard.m_fileOffer = FileOffer{};
+  clipboard.m_fileOfferSentTo = nullptr;
+  clipboard.m_fileOfferSentSeq = 0;
+  stopAllFileSenders();
+  if (m_primaryReceiver && m_primaryReceiveId == info->m_id) {
+    failPrimaryReceive();
+  }
+  if (m_primaryPromiseId == info->m_id) {
+    m_primaryPromiseId = 0;
+    m_primaryPromiseSeq = 0;
+    std::scoped_lock lock(m_primaryFetchMutex);
+    m_primaryFetch.reset();
+    m_primaryClient->clearFilePromise();
+  }
 
   // tell all other computers to take ownership of clipboard.  tell the
   // grabber that it's clipboard isn't dirty.
@@ -1456,6 +1488,16 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
+  // Protocol 1.9: files are offered by metadata only, never read at copy/switch time.
+  if (sender == m_primaryClient && m_enableClipboard) {
+    std::vector<std::string> paths;
+    if (m_primaryClient->getClipboardFilePaths(id, paths)) {
+      if (handlePrimaryFileOffer(id, seqNum, paths)) {
+        return;
+      }
+    }
+  }
+
   // get data. A sender that refuses to share its clipboard (for example a
   // file list over the size limit) must not replace what the peer holds, and
   // must not be read again and again.
@@ -1492,6 +1534,10 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
   clipboard.m_clipboardData = data;
+  clipboard.m_fileOffer = FileOffer{};
+  clipboard.m_fileOfferSentTo = nullptr;
+  clipboard.m_fileOfferSentSeq = 0;
+  stopAllFileSenders();
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
@@ -1551,10 +1597,44 @@ void Server::syncClipboards()
   }
 
   for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-    if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
+    ClipboardInfo &clipboard = m_clipboards[id];
+    if (clipboard.m_fileOffer.m_active) {
+      const bool ownerIsPrimary = clipboard.m_clipboardOwner == getName(m_primaryClient);
+      if (ownerIsPrimary) {
+        if (m_active == m_primaryClient) {
+          // Our own files: the clipboard already holds them.
+        } else if (m_active->fileClipboardSupported()) {
+          if (clipboard.m_fileOfferSentTo != m_active || clipboard.m_fileOfferSentSeq != clipboard.m_clipboardSeqNum) {
+            m_active->sendFileClipboardOffer(id, clipboard.m_clipboardSeqNum, clipboard.m_fileOffer.m_descriptor);
+            clipboard.m_fileOfferSentTo = m_active;
+            clipboard.m_fileOfferSentSeq = clipboard.m_clipboardSeqNum;
+          }
+        } else {
+          // Old peer: keep the eager behaviour.
+          if (m_primaryClient->getClipboard(id, &clipboard.m_clipboard)) {
+            clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+            m_active->setClipboard(id, &clipboard.m_clipboard);
+          }
+        }
+      } else if (m_active == m_primaryClient) {
+        if (m_primaryPromiseId != id || m_primaryPromiseSeq != clipboard.m_clipboardSeqNum) {
+          installPrimaryFilePromise(id);
+        }
+      } else if (m_active->fileClipboardSupported() && getName(m_active) != clipboard.m_clipboardOwner) {
+        // Another computer's files: relay the offer. (Streaming across two
+        // clients is not needed for the two-computer setup and is refused on fetch.)
+        if (clipboard.m_fileOfferSentTo != m_active || clipboard.m_fileOfferSentSeq != clipboard.m_clipboardSeqNum) {
+          m_active->sendFileClipboardOffer(id, clipboard.m_clipboardSeqNum, clipboard.m_fileOffer.m_descriptor);
+          clipboard.m_fileOfferSentTo = m_active;
+          clipboard.m_fileOfferSentSeq = clipboard.m_clipboardSeqNum;
+        }
+      }
       continue;
     }
-    m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+    if (clipboard.m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
+      continue;
+    }
+    m_active->setClipboard(id, &clipboard.m_clipboard);
   }
 }
 
@@ -2029,6 +2109,8 @@ bool Server::removeClient(BaseClientProxy *client)
   m_events->removeHandler(ClipboardGrabbed, client->getEventTarget());
   m_events->removeHandler(ClipboardChanged, client->getEventTarget());
 
+  cleanupFileClipboardForClient(client);
+
   // remove from list
   m_clients.erase(getName(client));
   m_clientSet.erase(i);
@@ -2156,4 +2238,487 @@ void Server::forceLeaveClient(const BaseClientProxy *client)
 
   // tell primary client about the active sides
   m_primaryClient->reconfigure(getActivePrimarySides());
+}
+
+
+//
+// Protocol 1.9 lazy file clipboard (paste-time transfer)
+//
+
+namespace {
+
+std::vector<std::string> topLevelItemNames(const deskflow::filedrag::Manifest &manifest)
+{
+  std::vector<std::string> names;
+  for (const auto &entry : manifest.entries) {
+    if (entry.path.find('/') == std::string::npos) {
+      names.push_back(entry.path);
+    }
+  }
+  return names;
+}
+
+} // namespace
+
+void Server::stopFileSender(BaseClientProxy *client)
+{
+  const auto it = m_fileSenders.find(client);
+  if (it == m_fileSenders.end()) {
+    return;
+  }
+  auto sender = std::move(it->second);
+  m_fileSenders.erase(it);
+  if (sender) {
+    sender->setDone(nullptr);
+    sender->stop();
+  }
+}
+
+void Server::stopAllFileSenders()
+{
+  std::vector<BaseClientProxy *> clients;
+  clients.reserve(m_fileSenders.size());
+  for (const auto &[client, sender] : m_fileSenders) {
+    clients.push_back(client);
+  }
+  for (BaseClientProxy *client : clients) {
+    stopFileSender(client);
+  }
+}
+
+void Server::resetFileOffer(ClipboardID id)
+{
+  if (id >= kClipboardEnd) {
+    return;
+  }
+  m_clipboards[id].m_fileOffer = FileOffer{};
+  m_clipboards[id].m_fileOfferSentTo = nullptr;
+  m_clipboards[id].m_fileOfferSentSeq = 0;
+  if (m_primaryReceiver && m_primaryReceiveId == id) {
+    failPrimaryReceive();
+  }
+  if (m_primaryPromiseId == id) {
+    m_primaryPromiseId = 0;
+    m_primaryPromiseSeq = 0;
+    std::scoped_lock lock(m_primaryFetchMutex);
+    m_primaryFetch.reset();
+    m_primaryClient->clearFilePromise();
+  }
+}
+
+void Server::cleanupFileClipboardForClient(BaseClientProxy *client)
+{
+  stopFileSender(client);
+  const std::string name = getName(client);
+  for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+    if (m_clipboards[id].m_fileOffer.m_active && m_clipboards[id].m_clipboardOwner == name) {
+      resetFileOffer(id);
+    }
+  }
+  if (m_primaryReceiver && m_primaryReceiveState) {
+    // The owner of the files went away: whoever waits for them must fail.
+    if (m_clipboards[m_primaryReceiveId].m_clipboardOwner == name) {
+      failPrimaryReceive();
+    }
+  }
+}
+
+bool Server::handlePrimaryFileOffer(ClipboardID id, uint32_t seqNum, const std::vector<std::string> &paths)
+{
+  const auto manifest = deskflow::fileclip::manifestFromPaths(paths);
+  if (!manifest || manifest->entries.empty()) {
+    return false;
+  }
+  ClipboardInfo &clipboard = m_clipboards[id];
+  const uint64_t total = manifest->totalSize();
+  const uint64_t limit = static_cast<uint64_t>(m_maximumClipboardSize) * 1024;
+  if (total > limit) {
+    LOG_WARN(
+        "file clip: not offering %llu bytes, limit is %llu bytes", static_cast<unsigned long long>(total),
+        static_cast<unsigned long long>(limit)
+    );
+    ipcSendToClient(
+        QStringLiteral("clipboardOverLimit"),
+        QStringLiteral("%1,%2").arg(static_cast<qint64>(total)).arg(static_cast<qint64>(limit))
+    );
+    ipcSendToClient(QStringLiteral("clipboardPreparingCancelled"));
+    // Do not fall back to the eager read: the clipboard is over the limit.
+    clipboard.m_fileOffer = FileOffer{};
+    clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+    return true;
+  }
+
+  clipboard.m_fileOffer.m_active = true;
+  clipboard.m_fileOfferSentTo = nullptr;
+  clipboard.m_fileOfferSentSeq = 0;
+  clipboard.m_fileOffer.m_descriptor = deskflow::fileclip::encodeDescriptor(*manifest);
+  clipboard.m_fileOffer.m_manifest = *manifest;
+  clipboard.m_fileOffer.m_paths = paths;
+  clipboard.m_fileOffer.m_itemNames = topLevelItemNames(*manifest);
+  clipboard.m_fileOffer.m_manifest = *manifest;
+  clipboard.m_clipboardData = clipboard.m_fileOffer.m_descriptor;
+  clipboard.m_clipboardSeqNum = seqNum;
+
+  LOG_INFO(
+      "file clip: primary offered %u file(s), %llu byte(s) in %zu item(s), seq=%u", manifest->fileCount(),
+      static_cast<unsigned long long>(total), clipboard.m_fileOffer.m_itemNames.size(), seqNum
+  );
+
+  // Tell the other computers that their clipboard is now owned by the primary.
+  for (const auto &[name, client] : m_clients) {
+    client->setClipboardDirty(id, client != m_primaryClient);
+  }
+
+  // If the pointer is already on an old peer, keep the eager behaviour for it.
+  if (m_active != m_primaryClient && !m_active->fileClipboardSupported()) {
+    if (m_primaryClient->getClipboard(id, &clipboard.m_clipboard)) {
+      clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+      m_active->setClipboard(id, &clipboard.m_clipboard);
+    }
+  }
+  return true;
+}
+
+void Server::installPrimaryFilePromise(ClipboardID id)
+{
+  ClipboardInfo &clipboard = m_clipboards[id];
+  const uint32_t seq = clipboard.m_clipboardSeqNum;
+  const std::vector<std::string> names = clipboard.m_fileOffer.m_itemNames;
+  {
+    std::scoped_lock lock(m_primaryFetchMutex);
+    m_primaryFetch.reset();
+  }
+  m_primaryPromiseId = id;
+  m_primaryPromiseSeq = seq;
+
+  LOG_INFO(
+      "file clip: installing lazy promise on the primary (%zu item(s), seq=%u)", names.size(), seq
+  );
+  const bool ok = m_primaryClient->setFilePromise(names, [this, id, seq](int itemIndex) -> std::vector<std::string> {
+    auto pick = [itemIndex](const std::vector<std::string> &paths) -> std::vector<std::string> {
+      if (itemIndex < 0) {
+        return paths;
+      }
+      if (static_cast<size_t>(itemIndex) < paths.size()) {
+        return {paths[static_cast<size_t>(itemIndex)]};
+      }
+      return {};
+    };
+
+    {
+      std::scoped_lock lock(m_primaryFetchMutex);
+      if (m_primaryFetch && m_primaryFetch->id == id && m_primaryFetch->seq == seq &&
+          m_primaryFetch->finished && m_primaryFetch->ok) {
+        return pick(m_primaryFetch->paths);
+      }
+    }
+
+    auto state = std::make_shared<FileFetchState>();
+    state->id = id;
+    state->seq = seq;
+    {
+      std::scoped_lock lock(m_primaryFetchMutex);
+      m_primaryFetch = state;
+    }
+    auto *request = new FileFetchRequest{id, seq, itemIndex, state};
+    m_events->addEvent(Event(EventTypes::ServerFileFetchRequest, this, request));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    std::unique_lock lock(state->mutex);
+    while (!state->finished) {
+      if (state->cv.wait_for(lock, std::chrono::milliseconds(20), [&] { return state->finished; })) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+      lock.unlock();
+#if defined(__APPLE__)
+      // The macOS pasteboard provider runs on the main thread; keep its loop
+      // (and the pasteboard's own work) moving while the files arrive on the
+      // event thread.
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+#else
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+      lock.lock();
+    }
+    if (!state->finished || !state->ok) {
+      LOG_WARN("file clip: paste fetch failed or timed out (id=%d seq=%u)", static_cast<int>(id), seq);
+      return {};
+    }
+    return pick(state->paths);
+  });
+  if (!ok) {
+    LOG_WARN("file clip: this computer cannot carry a lazy clipboard promise");
+  }
+}
+
+void Server::handleFileFetchRequest(const Event &event)
+{
+  const auto *req = static_cast<const FileFetchRequest *>(event.getData());
+  if (req == nullptr || !req->state) {
+    return;
+  }
+  auto state = req->state;
+  auto fail = [state] {
+    std::scoped_lock lock(state->mutex);
+    state->finished = true;
+    state->ok = false;
+    state->cv.notify_all();
+  };
+
+  if (req->id >= kClipboardEnd) {
+    fail();
+    return;
+  }
+  ClipboardInfo &clipboard = m_clipboards[req->id];
+  if (!clipboard.m_fileOffer.m_active || clipboard.m_clipboardOwner == getName(m_primaryClient) ||
+      clipboard.m_clipboardSeqNum != req->seq) {
+    LOG_WARN(
+        "file clip: primary fetch for stale offer id=%d seq=%u", static_cast<int>(req->id), req->seq
+    );
+    fail();
+    return;
+  }
+  BaseClientProxy *owner = nullptr;
+  for (const auto &[name, client] : m_clients) {
+    if (client != m_primaryClient && name == clipboard.m_clipboardOwner) {
+      owner = client;
+      break;
+    }
+  }
+  if (owner == nullptr) {
+    fail();
+    return;
+  }
+
+  // A new fetch replaces any transfer still in flight.
+  if (m_primaryReceiver) {
+    failPrimaryReceive();
+  }
+  m_primaryReceiver = std::make_unique<deskflow::fileclip::Receiver>();
+  m_primaryReceiveId = req->id;
+  m_primaryReceiveSeq = req->seq;
+  m_primaryReceiveState = state;
+  if (!m_primaryReceiver->start(req->id, req->seq, clipboard.m_fileOffer.m_manifest)) {
+    m_primaryReceiver.reset();
+    m_primaryReceiveState.reset();
+    fail();
+    return;
+  }
+  LOG_INFO(
+      "file clip: primary pasted, fetching id=%d seq=%u from \"%s\" (%u file(s), %llu bytes)", static_cast<int>(req->id),
+      req->seq, clipboard.m_clipboardOwner.c_str(), clipboard.m_fileOffer.m_manifest.fileCount(),
+      static_cast<unsigned long long>(m_primaryReceiver->total())
+  );
+  const auto total = static_cast<qint64>(m_primaryReceiver->total());
+  ipcSendToClient(
+      QStringLiteral("clipboardReceiving"),
+      QStringLiteral("%1,%2").arg(total).arg(QString::fromStdString(clipboard.m_clipboardOwner))
+  );
+  owner->sendFileClipboardFetch(req->id, req->seq);
+}
+
+void Server::failPrimaryReceive()
+{
+  if (m_primaryReceiver) {
+    m_primaryReceiver->abort();
+    m_primaryReceiver.reset();
+  }
+  if (m_primaryReceiveState) {
+    std::scoped_lock lock(m_primaryReceiveState->mutex);
+    m_primaryReceiveState->finished = true;
+    m_primaryReceiveState->ok = false;
+    m_primaryReceiveState->cv.notify_all();
+  }
+  m_primaryReceiveState.reset();
+}
+
+void Server::onFileClipboardOffer(BaseClientProxy *sender, ClipboardID id, uint32_t seq, const std::string &descriptor)
+{
+  if (!m_enableClipboard || m_maximumClipboardSize == 0 || id >= kClipboardEnd) {
+    return;
+  }
+  if (!m_clientSet.contains(sender)) {
+    return;
+  }
+  ClipboardInfo &clipboard = m_clipboards[id];
+  if (clipboard.m_clipboardOwner != getName(sender)) {
+    LOG_DEBUG(
+        "file offer: ignored id=%d seq=%u from \"%s\" (clipboard owned by \"%s\")", static_cast<int>(id), seq,
+        getName(sender).c_str(), clipboard.m_clipboardOwner.c_str()
+    );
+    return;
+  }
+  if (seq < clipboard.m_clipboardSeqNum) {
+    LOG_DEBUG("file offer: ignored stale id=%d seq=%u (have %u)", static_cast<int>(id), seq, clipboard.m_clipboardSeqNum);
+    return;
+  }
+  const auto manifest = deskflow::fileclip::decodeDescriptor(descriptor);
+  if (!manifest || manifest->entries.empty()) {
+    LOG_WARN("file offer: invalid descriptor from \"%s\" id=%d seq=%u", getName(sender).c_str(), static_cast<int>(id), seq);
+    return;
+  }
+  const uint64_t total = manifest->totalSize();
+  const uint64_t limit = static_cast<uint64_t>(m_maximumClipboardSize) * 1024;
+  if (total > limit) {
+    LOG_WARN(
+        "file offer: refused id=%d seq=%u from \"%s\" (%llu > %llu bytes)", static_cast<int>(id), seq,
+        getName(sender).c_str(), static_cast<unsigned long long>(total), static_cast<unsigned long long>(limit)
+    );
+    ipcSendToClient(
+        QStringLiteral("clipboardOverLimit"),
+        QStringLiteral("%1,%2").arg(static_cast<qint64>(total)).arg(static_cast<qint64>(limit))
+    );
+    return;
+  }
+
+  clipboard.m_clipboardSeqNum = seq;
+  clipboard.m_fileOfferSentTo = nullptr;
+  clipboard.m_fileOfferSentSeq = 0;
+  clipboard.m_fileOffer.m_active = true;
+  clipboard.m_fileOffer.m_descriptor = descriptor;
+  clipboard.m_fileOffer.m_manifest = *manifest;
+  clipboard.m_fileOffer.m_paths.clear();
+  clipboard.m_fileOffer.m_itemNames = topLevelItemNames(*manifest);
+  clipboard.m_clipboardData = descriptor;
+
+  LOG_INFO(
+      "file offer: \"%s\" offered %u file(s), %llu byte(s) in %zu item(s), seq=%u", getName(sender).c_str(),
+      manifest->fileCount(), static_cast<unsigned long long>(total), clipboard.m_fileOffer.m_itemNames.size(), seq
+  );
+  syncClipboardsWhenMouseIdle();
+}
+
+void Server::onFileClipboardFetch(BaseClientProxy *client, ClipboardID id, uint32_t seq)
+{
+  if (id >= kClipboardEnd) {
+    return;
+  }
+  ClipboardInfo &clipboard = m_clipboards[id];
+  const std::string ownerName = getName(m_primaryClient);
+  if (!clipboard.m_fileOffer.m_active || clipboard.m_clipboardSeqNum != seq) {
+    LOG_WARN(
+        "file fetch: \"%s\" asked for stale offer id=%d seq=%u", getName(client).c_str(), static_cast<int>(id), seq
+    );
+    client->sendFileClipboardCancel(id, seq, static_cast<uint8_t>(deskflow::fileclip::CancelReason::Superseded));
+    return;
+  }
+  if (clipboard.m_clipboardOwner != ownerName) {
+    // Files live on another client: relaying a client-to-client stream is not
+    // supported here; the two-computer setup only has the primary as source.
+    LOG_WARN(
+        "file fetch: \"%s\" asked for files owned by \"%s\" id=%d seq=%u (unsupported)", getName(client).c_str(),
+        clipboard.m_clipboardOwner.c_str(), static_cast<int>(id), seq
+    );
+    client->sendFileClipboardCancel(id, seq, static_cast<uint8_t>(deskflow::fileclip::CancelReason::SourceFailed));
+    return;
+  }
+
+  stopFileSender(client);
+  auto sender = std::make_unique<deskflow::fileclip::Sender>(
+      m_events, client->getStream(), id, seq, clipboard.m_fileOffer.m_paths
+  );
+  auto *raw = sender.get();
+  auto announced = std::make_shared<bool>(false);
+  const QString peer = QString::fromStdString(getName(client));
+  sender->setProgress([peer, raw, announced](uint64_t sent, uint64_t total) {
+    if (!*announced) {
+      *announced = true;
+      ipcSendToClient(
+          QStringLiteral("clipboardSending"),
+          QStringLiteral("%1,%2").arg(QString::number(total), peer)
+      );
+    }
+    ipcSendClipboardProgress(
+        QStringLiteral("sending"), static_cast<qint64>(sent), static_cast<qint64>(total), peer
+    );
+  });
+  sender->setDone([peer](bool ok) {
+    ipcSendToClient(QStringLiteral("clipboardSent"), peer);
+    if (!ok) {
+      LOG_WARN("file clip: streaming files to \"%s\" failed", peer.toStdString().c_str());
+    }
+  });
+  if (!sender->start()) {
+    LOG_WARN("file clip: cannot start streaming files to \"%s\"", getName(client).c_str());
+    client->sendFileClipboardCancel(id, seq, static_cast<uint8_t>(deskflow::fileclip::CancelReason::SourceFailed));
+    return;
+  }
+  m_fileSenders[client] = std::move(sender);
+  LOG_INFO(
+      "file clip: streaming id=%d seq=%u to \"%s\" (%llu bytes)", static_cast<int>(id), seq, getName(client).c_str(),
+      static_cast<unsigned long long>(raw->total())
+  );
+}
+
+void Server::onFileClipboardChunk(
+    BaseClientProxy *client, ClipboardID id, uint32_t seq, uint32_t entryIndex, uint64_t offset, const std::string &data
+)
+{
+  if (!m_primaryReceiver || m_primaryReceiveId != id || m_primaryReceiveSeq != seq) {
+    LOG_DEBUG("file clip: unexpected chunk from \"%s\" id=%d seq=%u", getName(client).c_str(), static_cast<int>(id), seq);
+    return;
+  }
+  if (!m_primaryReceiver->onChunk(entryIndex, offset, data)) {
+    LOG_WARN("file clip: bad chunk from \"%s\" id=%d seq=%u", getName(client).c_str(), static_cast<int>(id), seq);
+    client->sendFileClipboardCancel(id, seq, static_cast<uint8_t>(deskflow::fileclip::CancelReason::VerifyFailed));
+    failPrimaryReceive();
+    return;
+  }
+  const ClipboardInfo &clipboard = m_clipboards[id];
+  ipcSendClipboardProgress(
+      QStringLiteral("receiving"), static_cast<qint64>(m_primaryReceiver->received()),
+      static_cast<qint64>(m_primaryReceiver->total()), QString::fromStdString(clipboard.m_clipboardOwner)
+  );
+}
+
+void Server::onFileClipboardFinish(
+    BaseClientProxy *client, ClipboardID id, uint32_t seq, uint32_t entryIndex, const std::string &digest
+)
+{
+  if (!m_primaryReceiver || m_primaryReceiveId != id || m_primaryReceiveSeq != seq) {
+    return;
+  }
+  if (!m_primaryReceiver->onFinish(entryIndex, digest)) {
+    LOG_WARN("file clip: verification failed from \"%s\" id=%d seq=%u", getName(client).c_str(), static_cast<int>(id), seq);
+    client->sendFileClipboardCancel(id, seq, static_cast<uint8_t>(deskflow::fileclip::CancelReason::VerifyFailed));
+    failPrimaryReceive();
+    return;
+  }
+  if (!m_primaryReceiver->done()) {
+    return;
+  }
+  const std::vector<std::string> staged = m_primaryReceiver->stagedPaths();
+  const QString peer = QString::fromStdString(m_clipboards[id].m_clipboardOwner);
+  LOG_INFO("file clip: received %zu item(s) from \"%s\" id=%d seq=%u", staged.size(), peer.toStdString().c_str(), static_cast<int>(id), seq);
+  m_primaryReceiver.reset();
+  m_primaryReceiveState.reset();
+
+  {
+    std::scoped_lock lock(m_primaryFetchMutex);
+    if (m_primaryFetch && m_primaryFetch->id == id && m_primaryFetch->seq == seq) {
+      std::scoped_lock stateLock(m_primaryFetch->mutex);
+      m_primaryFetch->paths = staged;
+      m_primaryFetch->ok = true;
+      m_primaryFetch->finished = true;
+      m_primaryFetch->cv.notify_all();
+    }
+  }
+  ipcSendToClient(QStringLiteral("clipboardReceived"), peer);
+}
+
+void Server::onFileClipboardCancel(BaseClientProxy *client, ClipboardID id, uint32_t seq, uint8_t reason)
+{
+  LOG_WARN(
+      "file clip: cancel from \"%s\" id=%d seq=%u reason=%u", getName(client).c_str(), static_cast<int>(id), seq, reason
+  );
+  if (m_primaryReceiver && m_primaryReceiveId == id && m_primaryReceiveSeq == seq) {
+    failPrimaryReceive();
+  }
+  const auto it = m_fileSenders.find(client);
+  if (it != m_fileSenders.end() && it->second) {
+    stopFileSender(client);
+  }
 }

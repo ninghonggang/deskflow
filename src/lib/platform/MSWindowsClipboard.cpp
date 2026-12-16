@@ -10,6 +10,7 @@
 
 #include "base/Log.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "platform/ClipboardImage.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
@@ -335,6 +336,10 @@ bool MSWindowsClipboard::has(Format format) const
 std::string MSWindowsClipboard::get(Format format) const
 {
   if (format == IClipboard::Format::FileList) {
+    if (deskflow::fileclip::lazyFileClipboard()) {
+      // The peer takes files by paste-time fetch; do not read them here.
+      return {};
+    }
     HANDLE handle = GetClipboardData(CF_HDROP);
     const auto paths = readDropFiles(handle);
     if (paths.empty()) {
@@ -367,6 +372,20 @@ std::string MSWindowsClipboard::get(Format format) const
     LOG_WARN("clipboard has nothing to send for format: %d", format);
   }
   return data;
+}
+
+std::vector<std::string> MSWindowsClipboard::fileListPaths() const
+{
+  if (!OpenClipboard(m_window)) {
+    LOG_DEBUG("file clip: cannot open clipboard to list files (error=%lu)", GetLastError());
+    return {};
+  }
+  std::vector<std::string> paths;
+  if (IsClipboardFormatAvailable(CF_HDROP) != FALSE) {
+    paths = readDropFiles(GetClipboardData(CF_HDROP));
+  }
+  CloseClipboard();
+  return paths;
 }
 
 uint64_t MSWindowsClipboard::fileListSize() const

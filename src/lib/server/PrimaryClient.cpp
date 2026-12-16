@@ -139,6 +139,21 @@ void PrimaryClient::setClipboardDirty(ClipboardID id, bool dirty)
   m_clipboardDirty[id] = dirty;
 }
 
+bool PrimaryClient::getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const
+{
+  return m_computer->getClipboardFilePaths(id, paths);
+}
+
+bool PrimaryClient::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
+{
+  return m_computer->setFilePromise(itemNames, std::move(fetch));
+}
+
+void PrimaryClient::clearFilePromise()
+{
+  m_computer->clearFilePromise();
+}
+
 void PrimaryClient::keyDown(KeyID key, KeyModifierMask mask, KeyButton button, const std::string &)
 {
   if (m_fakeInputCount > 0) {

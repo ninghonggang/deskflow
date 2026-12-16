@@ -85,6 +85,9 @@ public:
   bool canLeave() override;
   void leave() override;
   bool setClipboard(ClipboardID, const IClipboard *) override;
+  bool getClipboardFilePaths(ClipboardID, std::vector<std::string> &paths) const override;
+  bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch) override;
+  void clearFilePromise() override;
   void checkClipboards() override;
   void openScreensaver(bool notify) override;
   void closeScreensaver() override;
@@ -267,6 +270,8 @@ private:
 
   // clipboard stuff
   bool m_ownClipboard;
+  //! Skip one clipboard-change notification after writing a file promise ourselves
+  bool m_ignoreClipboardChange = false;
   EventQueueTimer *m_clipboardTimer;
 
   EventQueueTimer *m_axTimer;

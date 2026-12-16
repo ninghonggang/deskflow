@@ -9,6 +9,7 @@
 
 #include "base/Log.h"
 #include "deskflow/FileClip.h"
+#include "deskflow/FileClipboard.h"
 #include "deskflow/ipc/CoreIpc.h"
 
 #include <algorithm>
@@ -204,6 +205,11 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
       bool tooLarge = false;
       for (const auto format : kCopyOrder) {
         if (!src->has(format)) {
+          continue;
+        }
+        if (format == Format::FileList && deskflow::fileclip::lazyFileClipboard()) {
+          // The copy is a metadata-only listing: the file contents are fetched
+          // from the source only if the peer actually pastes the offer.
           continue;
         }
         if (format == Format::FileList && src->fileListTooLarge()) {

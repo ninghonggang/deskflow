@@ -52,6 +52,18 @@ public:
   bool onGrabClipboard(ClipboardID);
   void onClipboardChanged(ClipboardID, const IClipboard *);
 
+  //! Sequence number attached to the most recent clipboard grab sent to the server.
+  uint32_t clipboardSequence() const
+  {
+    return m_clipboardSeqNum;
+  }
+
+  //! Offer the local files of clipboard \p id as a metadata-only offer (protocol 1.9).
+  virtual bool onFileOffer(ClipboardID, uint32_t, const std::string &)
+  {
+    return false;
+  }
+
   //@}
 
 protected:
@@ -70,6 +82,16 @@ protected:
   deskflow::IStream *getStream() const
   {
     return m_stream;
+  }
+
+  Client *client() const
+  {
+    return m_client;
+  }
+
+  IEventQueue *events() const
+  {
+    return m_events;
   }
 
 private:

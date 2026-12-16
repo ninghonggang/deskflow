@@ -9,6 +9,10 @@
 
 #include "server/BaseClientProxy.h"
 
+#include <functional>
+#include <string>
+#include <vector>
+
 namespace deskflow {
 class Computer;
 }
@@ -114,6 +118,13 @@ public:
   void setClipboard(ClipboardID, const IClipboard *) override;
   void grabClipboard(ClipboardID) override;
   void setClipboardDirty(ClipboardID, bool) override;
+
+  //! Absolute paths of files on the primary clipboard (no content read).
+  bool getClipboardFilePaths(ClipboardID id, std::vector<std::string> &paths) const;
+  //! Install/remove a lazy file offer on the primary clipboard (protocol 1.9).
+  using FilePromiseFetch = std::function<std::vector<std::string>(int)>;
+  bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch);
+  void clearFilePromise();
   void keyDown(KeyID, KeyModifierMask, KeyButton, const std::string &) override;
   void keyRepeat(KeyID, KeyModifierMask, int32_t count, KeyButton, const std::string &) override;
   void keyUp(KeyID, KeyModifierMask, KeyButton) override;

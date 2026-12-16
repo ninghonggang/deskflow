@@ -13,6 +13,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -51,6 +53,12 @@ struct Offer
   uint32_t seq = 0;
   filedrag::Manifest manifest;
 };
+
+//! When true, copying a file list only records metadata (paths, sizes): the
+//! file contents are not read into a payload. Used by a peer that negotiated
+//! the 1.9 lazy file clipboard, where a paste fetches the files instead.
+void setLazyFileClipboard(bool enabled);
+bool lazyFileClipboard();
 
 //! Encode/decode the manifest descriptor carried by kMsgCOffer.
 std::string encodeDescriptor(const filedrag::Manifest &manifest);
@@ -171,6 +179,123 @@ private:
   uint32_t m_current = UINT32_MAX;
   QCryptographicHash m_hash;
 };
+
+
+//! Receives chunks for one fetch into a staging folder and verifies them.
+class Receiver
+{
+public:
+  Receiver() = default;
+  Receiver(const Receiver &) = delete;
+  Receiver &operator=(const Receiver &) = delete;
+
+  //! Starts a new transfer with \p manifest. False when staging cannot be created.
+  bool start(ClipboardID id, uint32_t seq, const filedrag::Manifest &manifest);
+  bool active() const
+  {
+    return m_sink != nullptr && !m_done && !m_failed;
+  }
+  bool done() const
+  {
+    return m_done;
+  }
+  bool failed() const
+  {
+    return m_failed;
+  }
+  ClipboardID id() const
+  {
+    return m_id;
+  }
+  uint32_t seq() const
+  {
+    return m_seq;
+  }
+  uint64_t received() const;
+  uint64_t total() const;
+  //! Top-level staged paths once done() is true.
+  const std::vector<std::string> &stagedPaths() const
+  {
+    return m_staged;
+  }
+
+  bool onChunk(uint32_t entryIndex, uint64_t offset, const std::string &data);
+  bool onFinish(uint32_t entryIndex, const std::string &digest);
+
+  //! Removes the staging folder and changes nothing else.
+  void abort();
+  //! Drops all state after an abort (sink is destroyed).
+  void reset();
+
+private:
+  ClipboardID m_id = 0;
+  uint32_t m_seq = 0;
+  std::unique_ptr<Sink> m_sink;
+  bool m_done = false;
+  bool m_failed = false;
+  std::vector<std::string> m_staged;
+};
+
+//! Streams the files of a manifest over an existing stream, one chunk per flush.
+class Sender
+{
+public:
+  using ProgressFn = std::function<void(uint64_t sent, uint64_t total)>;
+  using DoneFn = std::function<void(bool ok)>;
+
+  Sender(
+      IEventQueue *events, deskflow::IStream *stream, ClipboardID id, uint32_t seq, std::vector<std::string> paths
+  );
+  ~Sender();
+  Sender(const Sender &) = delete;
+  Sender &operator=(const Sender &) = delete;
+
+  void setProgress(ProgressFn fn)
+  {
+    m_progress = std::move(fn);
+  }
+  void setDone(DoneFn fn)
+  {
+    m_done = std::move(fn);
+  }
+  //! Begins streaming. Returns false when the source could not be prepared.
+  bool start();
+  bool active() const
+  {
+    return m_active;
+  }
+  uint64_t sent() const
+  {
+    return m_sent;
+  }
+  uint64_t total() const
+  {
+    return m_total;
+  }
+  //! Cancels the transfer (sends FCANCEL User when active).
+  void stop();
+
+private:
+  void pump();
+  void finish(bool ok, bool cancel);
+
+  IEventQueue *m_events = nullptr;
+  deskflow::IStream *m_stream = nullptr;
+  void *m_streamTarget = nullptr;
+  ClipboardID m_id = 0;
+  uint32_t m_seq = 0;
+  std::vector<std::string> m_paths;
+  std::unique_ptr<Source> m_source;
+  uint64_t m_sent = 0;
+  uint64_t m_total = 0;
+  bool m_active = false;
+  bool m_handlersInstalled = false;
+  ProgressFn m_progress;
+  DoneFn m_done;
+};
+
+//! Default root folder of clipboard file staging.
+std::filesystem::path clipboardStagingRoot();
 
 //! Size of one data chunk on the wire, matching filedrag::kChunkSize.
 inline constexpr size_t kChunkSize = filedrag::kChunkSize;
