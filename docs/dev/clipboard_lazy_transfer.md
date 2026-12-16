@@ -348,10 +348,10 @@ stateDiagram-v2
   - 重入保护：`m_filePromiseRendering` 防止等待期间再次进入渲染。
 - macOS 侧同样需要门控（§10.4）：注册 promise 后剪贴板管理器会立刻读 `public.file-url`，误触发 CFET/进度。
 
-### 10.4 macOS：仅真实粘贴才走 provider 拉取
+### 10.4 macOS：NSFilePromiseProvider（非 NSPasteboardItemDataProvider）
 
-- 现象（2026-12-16）：Windows 复制后鼠标回到 Mac，`installPrimaryFilePromise` → `writeObjects` 后 **约同一时刻** 剪贴板助手读取 pasteboard → `provideDataForType` → `CFET` → 进度弹窗，用户尚未 ⌘V。
-- 实现（`OSXComputer.mm`）：`provideDataForType` 在 `filePasteGesturePending()` 为假时直接 return（延迟供给仍有效）；`⌘V`/`Ctrl+V`（keycode 9 + 修饰键）与鼠标按下记录 `s_lastPasteGestureMs`（800 ms 窗口，与 Windows 对齐）。
+- 现象：`NSPasteboardItemDataProvider` 在助手误读时若**不写数据**，AppKit 视为该类型已兑现，**⌘V 不会再次回调** → 粘贴无反应。
+- 实现：`writeObjects` 发布 `NSFilePromiseProvider`；真正粘贴时 `writePromiseToURL` → `fetch` → `CFET` → 拷贝到目标路径。助手误触不会消耗 promise。
 
 ---
 

@@ -33,10 +33,8 @@
 #include "platform/OSXPasteboardPeeker.h"
 #include "platform/OSXScreenSaver.h"
 
-#include <atomic>
-#include <chrono>
-
 #include <AppKit/NSEvent.h>
+#include <AppKit/NSFilePromiseProvider.h>
 #include <AppKit/NSPasteboard.h>
 #include <AppKit/NSPasteboardItem.h>
 #include <AvailabilityMacros.h>
@@ -94,91 +92,63 @@ struct OSXFilePromiseContext
 static NSMutableArray *s_filePromiseRetained = nil;
 static OSXFilePromiseContext *s_filePromiseContext = nullptr;
 
-static std::atomic<uint64_t> s_lastPasteGestureMs{0};
-static std::atomic<uint64_t> s_promiseInstalledMs{0};
-constexpr uint64_t kPasteGestureWindowMs = 800;
-// Ignore reads right after writeObjects; clipboard helpers poll within ~50 ms.
-constexpr uint64_t kPromiseInstallGraceMs = 500;
-// macOS virtual key code for the “V” key (US ANSI).
-constexpr uint32_t kVKPasteV = 9;
-
-static uint64_t pasteGestureNowMs()
-{
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-          .count()
-  );
-}
-
-static void noteFilePasteGesture()
-{
-  s_lastPasteGestureMs.store(pasteGestureNowMs());
-}
-
-static bool macPasteKeysDown()
-{
-  const CGEventSourceStateID state = kCGEventSourceStateHIDSystemState;
-  const bool vDown = CGEventSourceKeyState(state, kVKPasteV);
-  if (!vDown) {
-    return false;
-  }
-  const bool cmdDown = CGEventSourceKeyState(state, 55) || CGEventSourceKeyState(state, 54);
-  const bool ctrlDown = CGEventSourceKeyState(state, 59);
-  return cmdDown || ctrlDown;
-}
-
-static bool filePasteGesturePending()
-{
-  const uint64_t last = s_lastPasteGestureMs.load();
-  if (last != 0 && pasteGestureNowMs() - last <= kPasteGestureWindowMs) {
-    return true;
-  }
-  // Finder often asks for data after key-up; match Windows GetAsyncKeyState fallback.
-  return macPasteKeysDown();
-}
-
-@interface DeskflowFilePromiseItem : NSObject <NSPasteboardItemDataProvider>
+// NSFilePromiseProvider: AppKit retries paste until writePromiseToURL completes;
+// NSPasteboardItemDataProvider treats a no-data callback as finished (breaks ⌘V).
+@interface DeskflowFilePromiseDelegate : NSObject <NSFilePromiseProviderDelegate>
 @property (nonatomic, assign) int itemIndex;
+@property (nonatomic, copy) NSString *fileName;
 @property (nonatomic, assign) OSXFilePromiseContext *context;
 @end
 
-@implementation DeskflowFilePromiseItem
+@implementation DeskflowFilePromiseDelegate
 
-- (void)pasteboard:(NSPasteboard *)pasteboard
-                 item:(NSPasteboardItem *)item
-    provideDataForType:(NSPasteboardType)type
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider fileNameForType:(NSString *)fileType
 {
-  (void)pasteboard;
-  if (![type isEqualToString:NSPasteboardTypeFileURL]) {
-    return;
-  }
+  (void)filePromiseProvider;
+  (void)fileType;
+  return self.fileName.length > 0 ? self.fileName : @"file";
+}
+
+- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+           writePromiseToURL:(NSURL *)url
+           completionHandler:(void (^)(NSError *_Nullable error))completionHandler
+{
+  (void)filePromiseProvider;
+  LOG_INFO("file promise: writePromiseToURL \"%s\"", url.path.UTF8String ?: "");
   if (self.context == nullptr || !self.context->fetch) {
+    completionHandler([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]);
     return;
   }
-  const uint64_t installed = s_promiseInstalledMs.load();
-  const uint64_t now = pasteGestureNowMs();
-  const bool inInstallGrace = installed != 0 && now - installed < kPromiseInstallGraceMs;
-  if (inInstallGrace && !filePasteGesturePending()) {
-    LOG_DEBUG("file promise: spurious read during install grace (%llums), keeping the offer",
-              static_cast<unsigned long long>(now - installed));
-    return;
-  }
-  // After the grace window, any provider callback is treated as a real paste
-  // (Finder retries ⌘V). Requiring a gesture here broke paste when key state
-  // was already released before the callback ran.
-  LOG_INFO("file promise: paste read accepted for item %d", self.itemIndex);
   const auto paths = self.context->fetch(self.itemIndex);
   if (paths.empty()) {
+    LOG_WARN("file promise: paste fetch returned no paths (item %d)", self.itemIndex);
+    completionHandler(
+        [NSError errorWithDomain:@"deskflow.clipboard" code:1 userInfo:@{NSLocalizedDescriptionKey : @"fetch failed"}]
+    );
     return;
   }
-  NSString *path = [NSString stringWithUTF8String:paths.front().c_str()];
-  if (path == nil) {
+  NSString *srcPath = [NSString stringWithUTF8String:paths.front().c_str()];
+  if (srcPath == nil) {
+    completionHandler([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]);
     return;
   }
-  NSURL *url = [NSURL fileURLWithPath:path];
-  if (url != nil) {
-    [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
+  NSFileManager *const fm = [NSFileManager defaultManager];
+  NSString *destPath = url.path;
+  BOOL isDir = NO;
+  if ([fm fileExistsAtPath:destPath isDirectory:&isDir] && isDir) {
+    destPath = [destPath stringByAppendingPathComponent:self.fileName ?: @"file"];
   }
+  if ([fm fileExistsAtPath:destPath]) {
+    [fm removeItemAtPath:destPath error:nil];
+  }
+  NSError *copyError = nil;
+  if (![fm copyItemAtPath:srcPath toPath:destPath error:&copyError]) {
+    LOG_WARN("file promise: copy to paste target failed: %s", copyError.localizedDescription.UTF8String ?: "");
+    completionHandler(copyError);
+    return;
+  }
+  LOG_INFO("file promise: delivered \"%s\" for paste", destPath.UTF8String ?: "");
+  completionHandler(nil);
 }
 
 @end
@@ -978,8 +948,10 @@ bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, File
       if (s_filePromiseRetained == nil) {
         s_filePromiseRetained = [[NSMutableArray alloc] init];
       }
-      for (DeskflowFilePromiseItem *old in s_filePromiseRetained) {
-        old.context = nullptr;
+      for (DeskflowFilePromiseDelegate *old in s_filePromiseRetained) {
+        if ([old isKindOfClass:[DeskflowFilePromiseDelegate class]]) {
+          old.context = nullptr;
+        }
       }
       [s_filePromiseRetained removeAllObjects];
       if (s_filePromiseContext != nullptr) {
@@ -987,23 +959,22 @@ bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, File
         s_filePromiseContext = nullptr;
       }
       s_filePromiseContext = context;
-      s_lastPasteGestureMs.store(0);
-      s_promiseInstalledMs.store(pasteGestureNowMs());
 
       NSPasteboard *pb = [NSPasteboard generalPasteboard];
       [pb clearContents];
       NSMutableArray *items = [NSMutableArray array];
       for (size_t i = 0; i < names.size(); ++i) {
-        NSPasteboardItem *pbItem = [[NSPasteboardItem alloc] init];
-        DeskflowFilePromiseItem *provider = [[DeskflowFilePromiseItem alloc] init];
-        provider.itemIndex = static_cast<int>(i);
-        provider.context = context;
-        [pbItem setDataProvider:provider forTypes:@[ NSPasteboardTypeFileURL ]];
-        [items addObject:pbItem];
+        DeskflowFilePromiseDelegate *delegate = [[DeskflowFilePromiseDelegate alloc] init];
+        delegate.itemIndex = static_cast<int>(i);
+        delegate.fileName = [NSString stringWithUTF8String:names[i].c_str()];
+        delegate.context = context;
+        NSFilePromiseProvider *provider = [[NSFilePromiseProvider alloc] initWithFileType:@"public.item" delegate:delegate];
+        [items addObject:provider];
+        [s_filePromiseRetained addObject:delegate];
         [s_filePromiseRetained addObject:provider];
       }
       const BOOL ok = [pb writeObjects:items];
-      LOG_DEBUG("file promise: announced %zu item(s) on the pasteboard ok=%d", names.size(), ok ? 1 : 0);
+      LOG_INFO("file promise: announced %zu file promise(s) on the pasteboard ok=%d", names.size(), ok ? 1 : 0);
     }
   });
   LOG_DEBUG("file promise: scheduled offer with %zu item(s)", itemNames.size());
@@ -1015,8 +986,10 @@ void OSXComputer::clearFilePromise()
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
       if (s_filePromiseRetained != nil) {
-        for (DeskflowFilePromiseItem *old in s_filePromiseRetained) {
-          old.context = nullptr;
+        for (id old in s_filePromiseRetained) {
+          if ([old isKindOfClass:[DeskflowFilePromiseDelegate class]]) {
+            ((DeskflowFilePromiseDelegate *)old).context = nullptr;
+          }
         }
         [s_filePromiseRetained removeAllObjects];
       }
@@ -1251,9 +1224,6 @@ bool OSXComputer::onMouseButton(bool pressed, uint16_t macButton)
 
   if (pressed) {
     LOG_VERBOSE("event: button press button=%d", button);
-    if (s_filePromiseContext != nullptr) {
-      noteFilePasteGesture();
-    }
     if (button != kButtonNone) {
       KeyModifierMask mask = m_keyState->getActiveModifiers();
       sendEvent(EventTypes::PrimaryComputerButtonDown, ButtonInfo::alloc(button, mask));
@@ -1368,14 +1338,6 @@ bool OSXComputer::onKey(CGEventRef event)
   bool down = (eventKind == kCGEventKeyDown);
   bool up = (eventKind == kCGEventKeyUp);
   bool isRepeat = (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 1);
-
-  if (down && s_filePromiseContext != nullptr) {
-    const bool cmdOrCtrl =
-        (macMask & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)) != 0;
-    if (cmdOrCtrl && (virtualKey == kVKPasteV || virtualKey == 0x09)) {
-      noteFilePasteGesture();
-    }
-  }
 
   // map event to keys
   KeyModifierMask mask;
