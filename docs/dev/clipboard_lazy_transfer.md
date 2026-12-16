@@ -1,6 +1,6 @@
 # 剪贴板文件「粘贴时才传输」设计（v2，调研修订稿）
 
-状态：**设计稿 v2（待确认后开工，未实现）**
+状态：**已确认，M0 完成、M1 核心模块完成（协议编解码/收发状态机/单测），M2–M5 进行中**
 范围：macOS（主端 Server）↔ Windows（从端 Client）的**文件**剪贴板。
 前序提交：`de915b197`、`b06685d51`、`1d88ed971`、`67fb8931a`（`67fb8931a` 的“客户端 leave 即发送”将在本设计中撤销）。
 本文取代 v1 草稿；v1 中被否定的点（统一全格式 lazy、阻塞等时的线程模型未定）已修正。
@@ -288,3 +288,27 @@ stateDiagram-v2
 2. Windows 延迟 `CF_HDROP` 在部分第三方文件管理器（非 Explorer）兼容未知（M0 验证；兜底 OLE 虚拟文件）。
 3. 粘贴同步等待期间，发起粘贴的应用会转圈直到传输完成（这是“粘贴才传”的固有代价；GUI 弹窗独立进程不卡，可取消；≤128 MB 局域网预期数秒内）。
 4. 剪贴板管理器/历史工具读取剪贴板会提前触发真实拉取——属正确语义，但可能让传输早于用户粘贴发生。
+
+---
+
+## 12. M0 实测结论（原型验证，已通过）
+
+### 12.1 macOS（provider 回调）
+- 原型：`NSPasteboardItemDataProvider` 写 `public.file-url`；读取方 `[NSPasteboard readObjectsForClasses:@[NSURL]]` 被同步阻塞，直到回调返回数据。
+- `public.file-url` 的原始数据就是 URL 的 UTF-8 字节；只声明该类型，NSURL 读取即成功。
+- **回调运行在 owner 主线程**：直接在回调里等待会卡死 owner 的事件循环（core 的网络事件派发也在该线程）。原型验证**嵌套事件循环泵**可行：等待 2 s 期间主循环 timer 照常触发，读取方 2 s 后拿到 URL。
+- 结论：core 侧 provider 内用嵌套 `QEventLoop`（防重入 + 30 s 超时 + 可取消）等待拉取完成，再返回真实本地临时文件 URL。
+- 系统辅助功能未授权，无法脚本驱动 Finder 真粘贴；Finder 手工验收留 M4。
+
+### 12.2 Windows（delayed rendering）
+- 原型（`SetClipboardData(CF_HDROP, NULL)` 登记延迟呈现；隐藏窗口处理 `WM_RENDERFORMAT`）：
+  - `GetClipboardData` 同步触发 owner 的 `WM_RENDERFORMAT`（主线程），返回真实 `CF_HDROP` 后读取方拿到 `C:\Users\...\a.txt`。
+  - 在消息处理里 `Sleep` 会卡主线程消息循环；原型用消息泵（`PeekMessage/DispatchMessage`，Qt 下为嵌套事件/消息泵）等待 1.5 s 期间 timer 照常触发，随后 `SetClipboardData(real)` 成功。
+  - 响应 `WM_RENDERFORMAT` 时不得再次 `OpenClipboard`；按 `wParam` 格式分别填充；`WM_RENDERALLFORMATS`（退出/关机）不做网络等待。
+- 结论：Windows 目标端用延迟呈现 + 消息泵等待，语义与 macOS 一致。
+
+### 12.3 M1 已落地（`FileClipboard.h/.cpp` + `FileClipboardTests`）
+- 协议消息：`COFR%1i%4i%s`（描述符=manifest，仅路径/大小/类型）、`CFET%1i%4i`、`FCHK%1i%4i%4i%4i%4i%s`（entry、offset hi/lo、块数据）、`FFIN%1i%4i%4i%s`（文件结束+32B SHA-256）、`FCNL%1i%4i%1i`（取消原因）。
+- `Source`：复用 `filedrag::Manifest/FileReader`，按 64 KiB 流式读并逐文件算 SHA-256，含偏移统计。
+- `Sink`：复用 `filedrag::FileWriter` 落到临时目录（`.part`→校验后改名），校验顺序/大小/偏移/摘要；`complete()`、`stagedItems()`、`keep()`、`abort()`。
+- 单测 8 项全过：描述符往返、Source 流式读+摘要、Sink 全流程落盘、偏移乱序拒绝、摘要不符拒绝、超大块/非法条目拒绝。

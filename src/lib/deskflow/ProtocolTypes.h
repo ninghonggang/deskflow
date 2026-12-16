@@ -945,6 +945,16 @@ extern const char *const kMsgDMouseWheel1_0;
  * @since Protocol version 1.0
  */
 extern const char *const kMsgDClipboard;
+//! File clipboard lazy offer: id, sequence, descriptor (manifest only)
+extern const char *const kMsgCOffer;
+//! File clipboard fetch on paste: id, sequence
+extern const char *const kMsgCFetch;
+//! File clipboard chunk: id, sequence, entry index, offset high, offset low, data
+extern const char *const kMsgFChunk;
+//! File clipboard file finished: id, sequence, entry index, sha256 digest
+extern const char *const kMsgFFinish;
+//! File clipboard cancelled: id, sequence, reason
+extern const char *const kMsgFCancel;
 
 /** @} */ // end of protocol_clipboard group
 

@@ -51,6 +51,8 @@ add_library(${lib_name} STATIC ${PLATFORM_CODE}
   FileDrag.h
   FileClip.cpp
   FileClip.h
+  FileClipboard.cpp
+  FileClipboard.h
   IApp.h
   IClient.h
   IClipboard.cpp
