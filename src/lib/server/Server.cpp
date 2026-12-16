@@ -2170,6 +2170,17 @@ bool Server::addClient(BaseClientProxy *client)
   // tell primary client about the active sides
   m_primaryClient->reconfigure(getActivePrimarySides());
 
+  // Client proxy seq restarts after reconnect; drop stale offer/seq for this screen.
+  for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+    ClipboardInfo &clipboard = m_clipboards[id];
+    if (clipboard.m_clipboardOwner == name) {
+      resetFileOffer(id);
+      clipboard.m_clipboardSeqNum = 0;
+      clipboard.m_fileOfferSentTo = nullptr;
+      clipboard.m_fileOfferSentSeq = 0;
+    }
+  }
+
   updateLazyFileClipboard();
   return true;
 }

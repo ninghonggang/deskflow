@@ -112,13 +112,26 @@ static void noteFilePasteGesture()
   s_lastPasteGestureMs.store(pasteGestureNowMs());
 }
 
+static bool macPasteKeysDown()
+{
+  const CGEventSourceStateID state = kCGEventSourceStateHIDSystemState;
+  const bool vDown = CGEventSourceKeyState(state, kVKPasteV);
+  if (!vDown) {
+    return false;
+  }
+  const bool cmdDown = CGEventSourceKeyState(state, 55) || CGEventSourceKeyState(state, 54);
+  const bool ctrlDown = CGEventSourceKeyState(state, 59);
+  return cmdDown || ctrlDown;
+}
+
 static bool filePasteGesturePending()
 {
   const uint64_t last = s_lastPasteGestureMs.load();
   if (last != 0 && pasteGestureNowMs() - last <= kPasteGestureWindowMs) {
     return true;
   }
-  return false;
+  // Finder often asks for data after key-up; match Windows GetAsyncKeyState fallback.
+  return macPasteKeysDown();
 }
 
 @interface DeskflowFilePromiseItem : NSObject <NSPasteboardItemDataProvider>
