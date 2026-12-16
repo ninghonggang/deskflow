@@ -20,6 +20,7 @@
 #include <mach/mach_port.h>
 
 #include <bitset>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <thread>
@@ -45,6 +46,14 @@ class Mutex;
 class OSXComputer : public PlatformComputer
 {
 public:
+  //! Win→Mac vs Mac→Win clipboard poll states (`clipboard_lazy_transfer.md` §10.4). Logged as `phase=`.
+  enum class LazyClipboardPhase : uint8_t
+  {
+    Normal,
+    AwaitingRemotePaste,
+    IgnoringOwnPasteboardWrite,
+  };
+
   OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync = false);
 
   virtual ~OSXComputer();
@@ -88,6 +97,7 @@ public:
   bool getClipboardFilePaths(ClipboardID, std::vector<std::string> &paths) const override;
   bool setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch) override;
   void clearFilePromise() override;
+  void markOwnPasteboardWriteCompleted();
   void checkClipboards() override;
   void openScreensaver(bool notify) override;
   void closeScreensaver() override;
@@ -270,9 +280,12 @@ private:
 
   // clipboard stuff
   bool m_ownClipboard;
-  //! Skip one clipboard-change notification after writing a file promise ourselves
-  bool m_ignoreClipboardChange = false;
+  LazyClipboardPhase m_lazyClipboardPhase = LazyClipboardPhase::Normal;
+  int64_t m_remoteOfferBaselineChangeCount = 0;
+  int64_t m_ownWriteChangeCount = 0;
+  int m_ignoreClipboardChangeCount = 0;
   EventQueueTimer *m_clipboardTimer;
+  void resetRemoteFileOfferState();
 
   EventQueueTimer *m_axTimer;
 

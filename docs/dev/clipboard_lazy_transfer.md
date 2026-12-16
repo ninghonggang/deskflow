@@ -348,16 +348,25 @@ stateDiagram-v2
   - 重入保护：`m_filePromiseRendering` 防止等待期间再次进入渲染。
 - macOS 侧同样需要门控（§10.4）：注册 promise 后剪贴板管理器会立刻读 `public.file-url`，误触发 CFET/进度。
 
-### 10.4 macOS：NSFilePromiseProvider（非 NSPasteboardItemDataProvider）
+### 10.4 macOS（Win→Mac 接收端）：⌘V 时拉取，勿在跨屏时写 `public.file-url` promise
 
-- 现象：`NSPasteboardItemDataProvider` 在助手误读时若**不写数据**，AppKit 视为该类型已兑现，**⌘V 不会再次回调** → 粘贴无反应。
-- 实现：`writeObjects` 发布 `NSFilePromiseProvider`；真正粘贴时 `writePromiseToURL` → `fetch` → `CFET` → 拷贝到目标路径。助手误触不会消耗 promise。
+- **勿用** `NSFilePromiseProvider` + `NSPasteboard.general writeObjects`：该类面向**拖放**会话，其它 App **⌘V 不会**调 `writePromiseToURL`（Apple 文档/社区与实测一致）；曾用 `public.item` 作 `fileType` 还会在 `writeObjects` 时 **SIGSEGV**（GUI 显示「Deskflow 未在运行」）。
+- **勿在**鼠标回到 Mac 时往粘贴板写 `NSPasteboardTypeFileURL` 的 `NSPasteboardItemDataProvider`：
+  - 剪贴板助手/历史在 **~20–100 ms** 内就会读 `public.file-url`；
+  - 回调里**不写数据**时，AppKit 常认为该类型已兑现，**真 ⌘V 不再回调**（日志只有 `announced ok=1`，无 `primary pasted, fetching`）；
+  - 为补救而 **republish**（反复 `writeObjects`）会触发本机 `checkClipboards` → 误 `grab`、粘贴板 flavour 异常（`failed to list clipboard flavours`）。
+- **现方案（2026-12-16 用户验收通过）**：`OSXComputer::setFilePromise` 跨屏时**仅内存登记 offer**，粘贴板只写一行 **NSString 提示**（非 file-url）；Quartz **event tap** 在目标 App 之前收到 **⌘V** → `dispatch_sync` 主线程 `fulfillPendingFileOfferForPaste()` → Server `fetch`/`CFET` → `writeObjects(NSURL)` → 再把按键交给应用。等待传输时主线程用 `QEventLoop::processEvents`（§12.1）。`m_ignoreClipboardChangeCount` + `s_filePromiseContext` 避免把提示/拉取结果当成用户新复制。
+- **未覆盖**：菜单栏「粘贴」、部分非 ⌘V 手势（若需要可仿 Windows 记鼠标/修饰键手势后再拉取）。
+- **阶段机（`OSXComputer::LazyClipboardPhase`，日志带 `phase=`）**：
+  - `Normal`：常规轮询，本机复制 → `ClipboardGrabbed` → Mac→Win `primary offered`。
+  - `AwaitingRemotePaste`：Win→Mac 已在内存登记 offer，**不改写**系统粘贴板（避免提示文本被当成用户 Text 复制）；`changeCount` 未变则轮询直接 return，**只认 ⌘V** 拉取；`changeCount` 变化则视为本机新复制，丢弃远程 offer。
+  - `IgnoringOwnPasteboardWrite`：⌘V 兑现写入 `NSURL` 后短时忽略轮询，避免把刚写入的文件误报为本机 grab；此后 `changeCount` 再变则回到 `Normal`。
 
 ---
 
 ## 11. 遗留风险（设计已给对策）
 
-1. macOS provider 的调用线程与 Finder 行为未实测（M0 先把关；兜底为 RustDesk 式占位+观察，但已知其家目录/30 s 限制）。
+1. Win→Mac 已改为 ⌘V 主动拉取（§10.4），不再依赖跨屏时的 pasteboard provider；菜单「粘贴」仍待补。Mac→Win 仍用延迟 `CF_HDROP` + 手势门控（§10.3）。
 2. Windows 延迟 `CF_HDROP` 在部分第三方文件管理器（非 Explorer）兼容未知（M0 验证；兜底 OLE 虚拟文件）。
 3. 粘贴同步等待期间，发起粘贴的应用会转圈直到传输完成（这是“粘贴才传”的固有代价；GUI 弹窗独立进程不卡，可取消；≤128 MB 局域网预期数秒内）。
 4. 剪贴板管理器/历史工具读取剪贴板：实测 Windows 上 Snipaste 与系统剪贴板历史会在 `SetClipboardData(CF_HDROP, NULL)` 后 ~15 ms 立即 `GetClipboardData`，触发 `WM_RENDERFORMAT` 导致“未粘贴就传输”。已通过粘贴手势门控修复（见 §10.3）；第三方工具若在用户粘贴手势后 800 ms 内读剪贴板仍有极小概率误触发。
@@ -366,7 +375,7 @@ stateDiagram-v2
 
 ## 12. M0 实测结论（原型验证，已通过）
 
-### 12.1 macOS（provider 回调）
+### 12.1 macOS（provider 回调 — 原型；Win→Mac 生产路径见 §10.4）
 - 原型：`NSPasteboardItemDataProvider` 写 `public.file-url`；读取方 `[NSPasteboard readObjectsForClasses:@[NSURL]]` 被同步阻塞，直到回调返回数据。
 - `public.file-url` 的原始数据就是 URL 的 UTF-8 字节；只声明该类型，NSURL 读取即成功。
 - **回调运行在 owner 主线程**：直接在回调里等待会卡死 owner 的事件循环（core 的网络事件派发也在该线程）。原型验证**嵌套事件循环泵**可行：等待 2 s 期间主循环 timer 照常触发，读取方 2 s 后拿到 URL。
@@ -421,7 +430,25 @@ Client 复制文件时**在同一 TCP 流上先发 grab、紧接着发 COFR**（
 |---|---|
 | 分类文件 vs eager | `Client::sendClipboard`、`Server::onClipboardChanged` + `clipboardMarshalledWithoutFiles` |
 | 鼠标静止同步 | `syncClipboardsWhenMouseIdle`、`msUntilMouseIdle`、`syncClipboardsBeforeInput` |
-| Mac 粘贴拉取 | `installPrimaryFilePromise` → `ServerFileFetchRequest` → `handleFileFetchRequest` → `CFET` |
+| Mac Win→Mac 粘贴 | `installPrimaryFilePromise` → `OSXComputer::setFilePromise`（内存 offer）→ **⌘V** `fulfillPendingFileOfferForPaste` → `ServerFileFetchRequest` / `CFET` |
 | Win 粘贴拉取 | `MSWindowsComputer::onRenderFormat` + `ServerProxy1_9::fetchFilePathsFor` |
 | Win 后台读路径 | `MSWindowsComputer` 读路径线程（纯文件复制、不发 eager） |
 | Mac 截图→Win eager | Primary grab 后 `onClipboardChanged`（`39589cdb2` 一类修复） |
+
+### 13.5 Win→Mac 文件粘贴回归（2026-12-16，已修复）
+
+**症状**：Mac 复制→Win、双向文本/截图正常；仅 **Windows 复制文件 → Mac ⌘V** 无反应（或 core 崩溃后 GUI「未在运行」）。日志常见：COFR/`installing lazy promise`/`announced ok=1` 之后长时间无 `primary pasted, fetching`。
+
+**原因链（按尝试顺序，均与「弹窗只在真粘贴时出现」的改造相关，非上游 Deskflow 原版行为）**：
+
+| 阶段 | 做法 | 结果 |
+|------|------|------|
+| A | 跨屏写 `NSPasteboardItemDataProvider` + 助手误读时不写数据 | 误读消耗 promise，⌘V 不再回调 |
+| B | 加粘贴手势门控，误读不 `CFET` | 跨屏不误传，但粘贴仍无回调 |
+| C | `NSFilePromiseProvider` 写系统剪贴板 | **⌘V 根本不回调**；`public.item` 还导致 core 崩溃 |
+| D | 误读后 republish `writeObjects` | 与助手形成读→发循环；触发 `clipboard changed` 误 grab，状态更差 |
+| E | **终版 §10.4** | 跨屏不写 file-url；⌘V 在 event tap 里先 `CFET` 再写真实 `NSURL` |
+
+**验收日志关键字**：`registered … remote file(s) in memory` → `⌘V with a pending remote file offer` → `primary pasted, fetching` → `fulfilled paste with N file URL(s)`。
+
+**与 Windows 对称性**：Win 用 **延迟 CF_HDROP + `WM_RENDERFORMAT` 手势门控**（可拒绝渲染且格式仍可用）；Mac 上 **无法**用同样手段拒绝 `public.file-url` 误读而不破坏真粘贴，故接收端改为 **不在跨屏时注册 file-url**，只在 **⌘V** 时主动兑现。

@@ -79,7 +79,7 @@ bash tools/ai/logs.sh --grep 'WM_RENDERFORMAT|file promise|file clip'
 - **协议 1.9 `deskflow::fileclip`**：`COFR`（offer，`filedrag::Manifest` 描述符）、`CFET`（fetch 请求）、`FCHK`（64 KiB 分块）、`FFIN`（32 字节 SHA-256 校验）、`FCNL`（cancel，`User/Superseded/SourceFailed/VerifyFailed/Timeout`）。常量登记在 `src/lib/deskflow/ProtocolTypes.{h,cpp}`，消息常量 `kMsgC*`。
 - **核心状态机**：`src/lib/deskflow/FileClipboard.{h,cpp}`：`Source`（按需读文件、分块、逐文件 SHA-256）、`Sink`（`.part` 写入、偏移/大小/摘要校验、改名、`complete()/stagedItems()/abort()/keep()`）、`Receiver`/`Sender`（含 30 s 无活动超时 `kInactivityTimeoutSeconds`、`stalledFor()`、一次性超时定时器、`CancelReason` 令牌）、`requestTransferCancel()` 原子计数。
 - **懒模式开关**：`fileclip::setLazyFileClipboard(bool)` / `lazyFileClipboard()`。Client 端在 `setupComputer(minor>=9)` 打开，`cleanupComputer` 关闭；Server 端在 `updateLazyFileClipboard()`（add/removeClient）中仅当**所有**对端支持 1.9 时才在 primary 启用。`IClipboard::copy` 懒模式跳过 `FileList`；OSX/MSWindows 的 `get(FileList)` 在懒模式返回空。
-- **Mac（Server，文件源）**：`src/lib/platform/OSXComputer.mm/.h` 用 `NSPasteboardItemDataProvider`（`DeskflowFilePromiseItem`）+ `setFilePromise/clearFilePromise`；仅当读取方真正请求 `public.file-url` 时回调（系统不会主动取数）。`OSXClipboard.cpp`/`IClipboard.cpp` 懒模式适配。
+- **Mac（Server）**：`OSXComputer.mm` — Mac **作文件源**时 `getClipboardFilePaths` + `handlePrimaryFileOffer`；**Win→Mac 接收**时 `setFilePromise`（内存 offer + 文本提示）+ **⌘V** `fulfillPendingFileOfferForPaste`（见 §3.7、`clipboard_lazy_transfer.md` §10.4）。`OSXClipboard.cpp`/`IClipboard.cpp` 懒模式适配。
 - **Windows（Client，文件目标端）**：
   - 延迟 `CF_HDROP`：`SetClipboardData(CF_HDROP, NULL)` + `WM_RENDERALLFORMATS`；`MSWindowsComputer::onRenderFormat(CF_HDROP)` 同步拉取后 `SetClipboardData(真实 DROPFILES)`（`makeComputerDropFiles`）。
   - **粘贴手势门控**（见 §4，当前为无钩子轮询方案）：只放行真实粘贴。
@@ -111,6 +111,8 @@ bash tools/ai/logs.sh --grep 'WM_RENDERFORMAT|file promise|file clip'
    - **A3（Windows→Mac 在 Mac ⌘V 没进度条/完成提示）**：实测传输本已成功（`received 1 file(s), 12560552 bytes`），根因是当时手工重启了 core（新 PID）但 GUI 还是旧的，IPC 断开导致没有任何界面提示。重启 GUI（新进程）并确认 `core ipc server got new connection` 后解决。**教训/契约：手动重启 core 必须同时重启 GUI，否则无界面提示。**
 5. **取消/失败/超时（M4，`831a2c567` 等）**：`kInactivityTimeoutSeconds=30`；Sender 定时器超时发 `FCNL Timeout`；Source 异常发 `SourceFailed`；Receiver `stalledFor(30)`；Server 1 s 看门狗；Client `fetchFilePathsFor` 30 s 无进展发 `FCNL Timeout`；失败 → IPC `clipboardFailed` → 弹窗红 + 状态栏 + 可取消。
 6. **M3 懒模式一致性与 Windows 后台读文件路径修复**（`04521d305`/`3b9d6cc2d`）：非文件剪贴板恢复 eager；`MSWindowsClipboardTests` 补 link `io`（`d25d3394f`）；`MSWindowsComputer` 后台读剪贴板路径修死锁/卡顿，支撑纯文件/混合复制。
+7. **Win↔Mac 文件互相踩 clipboard 轮询（2026-12-16 17:04）**：上一版用「粘贴板是否有 Text」判断本机复制，会把 Win→Mac 的 **Deskflow 提示字符串** 当成 Mac 本机复制，提前清掉远程 offer；又用同一套忽略计数挡住 Mac 真复制 → Mac→Win 失效。**现用阶段机** `LazyClipboardPhase`（日志 `phase=` / `AwaitingRemotePaste`）：Win→Mac **不写**粘贴板，只记 `changeCount` + ⌘V；Mac 本机复制看 `changeCount` 变化；⌘V 兑现后走 `IgnoringOwnPasteboardWrite`。见 `clipboard_lazy_transfer.md` §10.4。
+8. **Win→Mac 文件 ⌘V 无反应 / core 崩溃（2026-12-16 下午，已验收）**：为「跨屏不传输、仅粘贴时传+弹窗」在 Mac 接收端试过 `NSPasteboardItemDataProvider`、`NSFilePromiseProvider`、republish，均失败或更糟（详见 `clipboard_lazy_transfer.md` **§10.4、§13.5**）。**根因**：macOS 在跨屏写 `public.file-url` promise 时，剪贴板助手 ~20 ms 误读会使 AppKit **不再为真 ⌘V 回调**；`NSFilePromiseProvider` 不适用于通用剪贴板；republish 触发本机误 grab。**终版**：跨屏只在内存保留 offer + 文本提示；**⌘V** 在 `OSXComputer` event tap 中先 `CFET` 再 `writeObjects(NSURL)`。Mac→Win 文件、双向文本/截图不受影响。
 
 ## 4. 当前部署状态（2026-12-16 14:31）
 
@@ -161,12 +163,12 @@ ditto build-clipboard/bin/Deskflow.app /Applications/Deskflow-TIS.app   # 覆盖
 ### 5.3 排查命令速查
 
 - 首选：`bash tools/ai/logs.sh`（Windows tail）、`bash tools/ai/logs.sh --errors`、`bash tools/ai/logs.sh --grep '...'`、`bash tools/ai/logs.sh --mac`（Mac core+GUI，当前路径 `/tmp/core-m4.log`、`/tmp/gui-m4.log`）。
-- Mac 侧关键日志：offer 发出 `file clip: primary offered ...`、粘贴触发 `primary pasted, fetching ...`、收到 `received 1 file(s), ...`；过期请求 `asked for stale offer`。
+- Mac 侧关键日志（Win→Mac）：`file offer: … offered`、`installing lazy promise`、`registered … remote file(s) in memory`、⌘V 时 `⌘V with a pending remote file offer`、`primary pasted, fetching`、`fulfilled paste with … file URL(s)`；勿再期望跨屏时的 `provideDataForType`（已废弃）。过期请求 `asked for stale offer`。
 - Windows 侧关键日志：`file promise: registered delayed CF_HDROP`、`WM_RENDERFORMAT format=15`、`render request without a paste, keeping the offer`（被门控拒）、`paste requested ... fetching`、`rendered N file(s), SetClipboardData=...`（放行成功）、`cancelled by peer ... reason=`（`Superseded=1` 表示被新剪贴板覆盖）。
 
 ## 6. 接手要点 / 下一步
 
-1. **先复测 A4→A5→A3**。Win→Mac 若仍无反应，查 Mac `~/deskflow.log` 是否出现 `file offer: ignored … owned by`（应为 `adopting owner` + `installing lazy promise`）；根因见 `clipboard_lazy_transfer.md` §13.1。若 Windows 粘贴仍失败：
+1. **回归**：A4/A5/A3 中 Win→Mac 文件已于 2026-12-16 验收（§3.7）；若回退，先查 Mac 是否又往粘贴板写了 `public.file-url` provider（§13.5）。Win→Mac 若仍无反应，查 `adopting owner` + `installing lazy promise` + ⌘V 日志链（§13.1 竞态、§10.4 兑现路径）。若 Windows 粘贴仍失败：
    - 看 `core-interactive.log` 是否有 `WM_RENDERFORMAT ... render request without a paste`（说明手势未被识别——检查是否装了旧二进制 `8cfffcfed`，旧版会打 `paste input hooks` 且鼠标卡）；
    - 若无任何 `WM_RENDERFORMAT`，看目标应用是否根本没请求 CF_HDROP（用 `IsClipboardFormatAvailable`/简单程序验证）；
    - 若出现 `rendered N file(s)` 而 Mac 没收到 `CFET`，查网络/协议版本协商（`minor>=9`）与 `ServerProxy1_9::fetchFilePathsFor` 日志。

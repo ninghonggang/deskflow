@@ -34,9 +34,7 @@
 #include "platform/OSXScreenSaver.h"
 
 #include <AppKit/NSEvent.h>
-#include <AppKit/NSFilePromiseProvider.h>
 #include <AppKit/NSPasteboard.h>
-#include <AppKit/NSPasteboardItem.h>
 #include <AvailabilityMacros.h>
 #include <IOKit/hidsystem/event_status_driver.h>
 #include <dispatch/dispatch.h>
@@ -84,74 +82,78 @@ namespace {
 struct OSXFilePromiseContext
 {
   std::function<std::vector<std::string>(int)> fetch;
+  std::vector<std::string> itemNames;
+  OSXComputer *owner = nullptr;
 };
 
 } // namespace
 
-// Retained on the main thread while the clipboard carries the offer.
-static NSMutableArray *s_filePromiseRetained = nil;
 static OSXFilePromiseContext *s_filePromiseContext = nullptr;
 
-// NSFilePromiseProvider: AppKit retries paste until writePromiseToURL completes;
-// NSPasteboardItemDataProvider treats a no-data callback as finished (breaks ⌘V).
-@interface DeskflowFilePromiseDelegate : NSObject <NSFilePromiseProviderDelegate>
-@property (nonatomic, assign) int itemIndex;
-@property (nonatomic, copy) NSString *fileName;
-@property (nonatomic, assign) OSXFilePromiseContext *context;
-@end
+// macOS virtual key code for the “V” key (US ANSI).
+constexpr uint32_t kVKPasteV = 9;
 
-@implementation DeskflowFilePromiseDelegate
-
-- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider fileNameForType:(NSString *)fileType
+static bool fulfillPendingFileOfferForPaste()
 {
-  (void)filePromiseProvider;
-  (void)fileType;
-  return self.fileName.length > 0 ? self.fileName : @"file";
+  if (s_filePromiseContext == nullptr || !s_filePromiseContext->fetch) {
+    return false;
+  }
+  OSXFilePromiseContext *const context = s_filePromiseContext;
+  OSXComputer *const owner = context->owner;
+  const size_t itemCount = std::max<size_t>(context->itemNames.size(), 1);
+
+  NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+  for (size_t i = 0; i < itemCount; ++i) {
+    const auto paths = context->fetch(static_cast<int>(i));
+    if (paths.empty()) {
+      LOG_WARN("file promise: paste fetch returned no paths (item %zu)", i);
+      return false;
+    }
+    for (const auto &path : paths) {
+      NSString *nsPath = [NSString stringWithUTF8String:path.c_str()];
+      if (nsPath == nil) {
+        continue;
+      }
+      NSURL *url = [NSURL fileURLWithPath:nsPath];
+      if (url != nil) {
+        [urls addObject:url];
+      }
+    }
+  }
+  if (urls.count == 0) {
+    return false;
+  }
+  NSPasteboard *pb = [NSPasteboard generalPasteboard];
+  [pb clearContents];
+  const BOOL ok = [pb writeObjects:urls];
+  if (owner != nullptr) {
+    owner->markOwnPasteboardWriteCompleted();
+  }
+  LOG_INFO(
+      "file promise: fulfilled paste with %lu file URL(s) ok=%d", static_cast<unsigned long>(urls.count), ok ? 1 : 0
+  );
+  delete s_filePromiseContext;
+  s_filePromiseContext = nullptr;
+  return ok;
 }
 
-- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
-           writePromiseToURL:(NSURL *)url
-           completionHandler:(void (^)(NSError *_Nullable error))completionHandler
+static int64_t currentPasteboardChangeCount()
 {
-  (void)filePromiseProvider;
-  LOG_INFO("file promise: writePromiseToURL \"%s\"", url.path.UTF8String ?: "");
-  if (self.context == nullptr || !self.context->fetch) {
-    completionHandler([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]);
-    return;
-  }
-  const auto paths = self.context->fetch(self.itemIndex);
-  if (paths.empty()) {
-    LOG_WARN("file promise: paste fetch returned no paths (item %d)", self.itemIndex);
-    completionHandler(
-        [NSError errorWithDomain:@"deskflow.clipboard" code:1 userInfo:@{NSLocalizedDescriptionKey : @"fetch failed"}]
-    );
-    return;
-  }
-  NSString *srcPath = [NSString stringWithUTF8String:paths.front().c_str()];
-  if (srcPath == nil) {
-    completionHandler([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil]);
-    return;
-  }
-  NSFileManager *const fm = [NSFileManager defaultManager];
-  NSString *destPath = url.path;
-  BOOL isDir = NO;
-  if ([fm fileExistsAtPath:destPath isDirectory:&isDir] && isDir) {
-    destPath = [destPath stringByAppendingPathComponent:self.fileName ?: @"file"];
-  }
-  if ([fm fileExistsAtPath:destPath]) {
-    [fm removeItemAtPath:destPath error:nil];
-  }
-  NSError *copyError = nil;
-  if (![fm copyItemAtPath:srcPath toPath:destPath error:&copyError]) {
-    LOG_WARN("file promise: copy to paste target failed: %s", copyError.localizedDescription.UTF8String ?: "");
-    completionHandler(copyError);
-    return;
-  }
-  LOG_INFO("file promise: delivered \"%s\" for paste", destPath.UTF8String ?: "");
-  completionHandler(nil);
+  return static_cast<int64_t>([[NSPasteboard generalPasteboard] changeCount]);
 }
 
-@end
+static const char *lazyClipboardPhaseName(OSXComputer::LazyClipboardPhase phase)
+{
+  switch (phase) {
+  case OSXComputer::LazyClipboardPhase::Normal:
+    return "Normal";
+  case OSXComputer::LazyClipboardPhase::AwaitingRemotePaste:
+    return "AwaitingRemotePaste";
+  case OSXComputer::LazyClipboardPhase::IgnoringOwnPasteboardWrite:
+    return "IgnoringOwnPasteboardWrite";
+  }
+  return "?";
+}
 
 //
 // OSXComputer
@@ -938,43 +940,40 @@ bool OSXComputer::getClipboardFilePaths(ClipboardID id, std::vector<std::string>
   return !paths.empty();
 }
 
+void OSXComputer::markOwnPasteboardWriteCompleted()
+{
+  m_lazyClipboardPhase = LazyClipboardPhase::IgnoringOwnPasteboardWrite;
+  m_ownWriteChangeCount = currentPasteboardChangeCount();
+  m_ignoreClipboardChangeCount = 12;
+}
+
+void OSXComputer::resetRemoteFileOfferState()
+{
+  if (s_filePromiseContext != nullptr) {
+    delete s_filePromiseContext;
+    s_filePromiseContext = nullptr;
+  }
+  m_lazyClipboardPhase = LazyClipboardPhase::Normal;
+  m_remoteOfferBaselineChangeCount = 0;
+}
+
 bool OSXComputer::setFilePromise(const std::vector<std::string> &itemNames, FilePromiseFetch fetch)
 {
-  auto *context = new OSXFilePromiseContext{std::move(fetch)};
-  std::vector<std::string> names = itemNames;
-  m_ignoreClipboardChange = true;
+  auto *context = new OSXFilePromiseContext{std::move(fetch), itemNames, this};
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      if (s_filePromiseRetained == nil) {
-        s_filePromiseRetained = [[NSMutableArray alloc] init];
-      }
-      for (DeskflowFilePromiseDelegate *old in s_filePromiseRetained) {
-        if ([old isKindOfClass:[DeskflowFilePromiseDelegate class]]) {
-          old.context = nullptr;
-        }
-      }
-      [s_filePromiseRetained removeAllObjects];
       if (s_filePromiseContext != nullptr) {
         delete s_filePromiseContext;
         s_filePromiseContext = nullptr;
       }
       s_filePromiseContext = context;
-
-      NSPasteboard *pb = [NSPasteboard generalPasteboard];
-      [pb clearContents];
-      NSMutableArray *items = [NSMutableArray array];
-      for (size_t i = 0; i < names.size(); ++i) {
-        DeskflowFilePromiseDelegate *delegate = [[DeskflowFilePromiseDelegate alloc] init];
-        delegate.itemIndex = static_cast<int>(i);
-        delegate.fileName = [NSString stringWithUTF8String:names[i].c_str()];
-        delegate.context = context;
-        NSFilePromiseProvider *provider = [[NSFilePromiseProvider alloc] initWithFileType:@"public.item" delegate:delegate];
-        [items addObject:provider];
-        [s_filePromiseRetained addObject:delegate];
-        [s_filePromiseRetained addObject:provider];
-      }
-      const BOOL ok = [pb writeObjects:items];
-      LOG_INFO("file promise: announced %zu file promise(s) on the pasteboard ok=%d", names.size(), ok ? 1 : 0);
+      m_remoteOfferBaselineChangeCount = currentPasteboardChangeCount();
+      m_lazyClipboardPhase = LazyClipboardPhase::AwaitingRemotePaste;
+      LOG_INFO(
+          "file clip: phase → AwaitingRemotePaste (%zu remote file(s), pasteboard changeCount=%lld; use ⌘V — "
+          "not modifying pasteboard)",
+          context->itemNames.size(), static_cast<long long>(m_remoteOfferBaselineChangeCount)
+      );
     }
   });
   LOG_DEBUG("file promise: scheduled offer with %zu item(s)", itemNames.size());
@@ -985,18 +984,8 @@ void OSXComputer::clearFilePromise()
 {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      if (s_filePromiseRetained != nil) {
-        for (id old in s_filePromiseRetained) {
-          if ([old isKindOfClass:[DeskflowFilePromiseDelegate class]]) {
-            ((DeskflowFilePromiseDelegate *)old).context = nullptr;
-          }
-        }
-        [s_filePromiseRetained removeAllObjects];
-      }
-      if (s_filePromiseContext != nullptr) {
-        delete s_filePromiseContext;
-        s_filePromiseContext = nullptr;
-      }
+      resetRemoteFileOfferState();
+      LOG_DEBUG("file clip: phase → Normal (clearFilePromise)");
     }
   });
 }
@@ -1027,12 +1016,45 @@ void OSXComputer::checkClipboards()
   if (!m_pasteboard.synchronize()) {
     return;
   }
-  if (m_ignoreClipboardChange) {
-    // The pasteboard changed because we wrote a file offer placeholder ourselves.
-    m_ignoreClipboardChange = false;
-    LOG_DEBUG("file clip: pasteboard now carries our file offer, not a new copy");
+
+  const int64_t changeCount = currentPasteboardChangeCount();
+  LOG_VERBOSE(
+      "file clip: poll phase=%s changeCount=%lld remoteBaseline=%lld ownWrite=%lld", lazyClipboardPhaseName(m_lazyClipboardPhase),
+      static_cast<long long>(changeCount), static_cast<long long>(m_remoteOfferBaselineChangeCount),
+      static_cast<long long>(m_ownWriteChangeCount)
+  );
+
+  if (m_lazyClipboardPhase == LazyClipboardPhase::AwaitingRemotePaste) {
+    if (changeCount == m_remoteOfferBaselineChangeCount) {
+      return;
+    }
+    LOG_INFO(
+        "file clip: phase AwaitingRemotePaste → Normal (user changed pasteboard %lld→%lld, local copy wins)",
+        static_cast<long long>(m_remoteOfferBaselineChangeCount), static_cast<long long>(changeCount)
+    );
+    resetRemoteFileOfferState();
+  }
+
+  if (m_lazyClipboardPhase == LazyClipboardPhase::IgnoringOwnPasteboardWrite) {
+    if (changeCount != m_ownWriteChangeCount) {
+      LOG_DEBUG(
+          "file clip: phase IgnoringOwnPasteboardWrite → Normal (pasteboard changed after our fulfill write)"
+      );
+      m_lazyClipboardPhase = LazyClipboardPhase::Normal;
+      m_ignoreClipboardChangeCount = 0;
+    } else if (m_ignoreClipboardChangeCount > 0) {
+      --m_ignoreClipboardChangeCount;
+      LOG_DEBUG("file clip: ignoring poll after our own pasteboard write (%d left)", m_ignoreClipboardChangeCount);
+      return;
+    } else {
+      m_lazyClipboardPhase = LazyClipboardPhase::Normal;
+    }
+  } else if (m_ignoreClipboardChangeCount > 0) {
+    --m_ignoreClipboardChangeCount;
+    LOG_DEBUG("file clip: ignoring stale own-write counter (%d left)", m_ignoreClipboardChangeCount);
     return;
   }
+
   // An oversized file list cannot be shared. Do not claim the clipboard for
   // it either: taking it would clear the clipboard the peer holds, only for
   // the copy to be refused, and reading it would stall the event thread.
@@ -1338,6 +1360,16 @@ bool OSXComputer::onKey(CGEventRef event)
   bool down = (eventKind == kCGEventKeyDown);
   bool up = (eventKind == kCGEventKeyUp);
   bool isRepeat = (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 1);
+
+  if (down && s_filePromiseContext != nullptr) {
+    const bool cmdOrCtrl = (macMask & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)) != 0;
+    if (cmdOrCtrl && virtualKey == kVKPasteV) {
+      LOG_INFO("file promise: ⌘V with a pending remote file offer, fetching…");
+      dispatch_sync(dispatch_get_main_queue(), ^{
+        fulfillPendingFileOfferForPaste();
+      });
+    }
+  }
 
   // map event to keys
   KeyModifierMask mask;

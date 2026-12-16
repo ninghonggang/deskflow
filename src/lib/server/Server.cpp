@@ -2562,10 +2562,9 @@ void Server::installPrimaryFilePromise(ClipboardID id)
       }
       lock.unlock();
 #if defined(__APPLE__)
-      // The macOS pasteboard provider runs on the main thread; keep its loop
-      // (and the pasteboard's own work) moving while the files arrive on the
-      // event thread.
-      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+      // Provider callback runs on the main thread (see clipboard_lazy_transfer §12.1).
+      QEventLoop loop;
+      loop.processEvents(QEventLoop::AllEvents, 20);
 #else
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
 #endif
