@@ -16,6 +16,8 @@
 | 过滤 Windows 日志 | `bash tools/ai/logs.sh --grep 'file clip'` |
 | 查看 Windows 部署输出 | `bash tools/ai/logs.sh --deploy-out` |
 | 查看 Mac core + GUI 日志 | `bash tools/ai/logs.sh --mac`（可用 `-n` / `--errors` / `--grep`） |
+| **Cursor 拉起 Mac server**（先给 **Cursor.app** 辅助功能；`start_new_session` 脱离 Agent） | `bash tools/ai/mac-start.sh`（`--status`） |
+| **Mac 键鼠/崩溃/TCC 专题**（WorkBuddy 实测心法，比本文更全） | `~/.workbuddy/skills/deskflow-troubleshooting/SKILL.md` §9 |
 
 脚本前置条件（当前这台 Mac 上已满足）：
 
@@ -42,6 +44,13 @@ bash tools/ai/logs.sh --grep 'WM_RENDERFORMAT|file promise|file clip'
 ```
 
 注意：`win-deploy.sh` 自己会执行 `git push`；若 CI 失败，脚本会打印失败 job 的最后 100 行日志并退出非 0。Windows 远端日志固定是 `C:\Users\nhg\core-interactive.log`（每次部署前归档为 `core-interactive.before-final.log`）。Windows 端已知问题与排查见 §4、§6。
+
+**Mac 服务端（Cursor 推荐）**：
+1. 一次性：**系统设置 → 隐私与安全性 → 辅助功能** 勾选 **Cursor.app** 和 **Deskflow-TIS**（TCC；见 WorkBuddy skill §9.9）。
+2. Agent 执行 `bash tools/ai/mac-start.sh`（内部 `python3` + `Popen(..., start_new_session=True)` 起 GUI，由 GUI QProcess 拉 `deskflow-core`）。**不要用** `nohup`、**不要** LaunchAgent/裸 `deskflow-core`（自签 TIS 会 `FATAL: assistive devices does not trust`）。
+3. 成功标志：`lsof -iTCP:24800 -sTCP:LISTEN`；`~/deskflow.log` 有 `accepted client connection`，无 assistive FATAL。
+4. WorkBuddy 时期等价物是 BashTool **后台任务** `exec`（见 `~/.workbuddy/skills/deskflow-troubleshooting/SKILL.md` §9）；回合结束后进程仍可能存活，应用 `--status` 验证，勿 `pkill -f Deskflow`。
+5. 开机常驻：用户可把 Deskflow-TIS 加入 **登录项**（WorkBuddy 也未自动做）。
 
 ## 1. 一页速览
 
@@ -124,9 +133,7 @@ ditto build-clipboard/bin/Deskflow.app /Applications/Deskflow-TIS.app   # 覆盖
 
 - 单元测试（在 `build-clipboard` 对应目录下直接运行）：
   `./build-clipboard/src/unittests/deskflow/FileClipboardTests`、`ClipboardTests`、`FileClipTests`、`ClipboardChunksTests`、`./build-clipboard/src/unittests/client/ServerProxyTests`、`./build-clipboard/src/unittests/platform/OSXClipboardTests`。
-- 重启运行（**core 与 GUI 必须一起重启**，否则 IPC 断连无界面提示）：
-  - core：`/Applications/Deskflow-TIS.app/Contents/MacOS/deskflow-core server`（输出/DEBUG 级别日志到 `/tmp/core-m4.log` 或新文件；配置在 `~/Library/Deskflow/`）
-  - GUI：`/Applications/Deskflow-TIS.app/Contents/MacOS/Deskflow`（日志 `/tmp/gui-m4.log`）
+- 重启运行：**`bash tools/ai/mac-start.sh`**（见上文 Cursor 推荐）。手工等价：同目录脚本里的 `python3` + `start_new_session=True` 启动 `…/Deskflow`。禁止 `nohup` / `pkill -f Deskflow`。
   - 确认 GUI 连上 core：`grep "core ipc server got new connection" /tmp/gui-m4.log /tmp/core-m4.log` 等；确认 `lsof -nP -iTCP:24800` 有 Mac 与 192.168.0.51 的 ESTABLISHED。
 - 注意：工作区里的 6 个 `translations/deskflow_*.ts` 常被 lupdate 改动（非本任务），**不要提交**。
 

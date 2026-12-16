@@ -1261,6 +1261,12 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     m_primaryClient->clearFilePromise();
   }
 
+  // Primary grab clears cached marshalled data above; re-read the OS clipboard so
+  // a screenshot/copy on the Mac is not lost before the user switches to Windows.
+  if (grabber == m_primaryClient) {
+    onClipboardChanged(m_primaryClient, info->m_id, info->m_sequenceNumber);
+  }
+
   // tell all other computers to take ownership of clipboard.  tell the
   // grabber that it's clipboard isn't dirty.
   for (auto index = m_clients.begin(); index != m_clients.end(); ++index) {
@@ -1521,12 +1527,18 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
-  // Protocol 1.9: files are offered by metadata only, never read at copy/switch time.
+  // Protocol 1.9: files by metadata only — but text/image must stay eager (A6 screenshots).
   if (sender == m_primaryClient && m_enableClipboard) {
-    std::vector<std::string> paths;
-    if (m_primaryClient->getClipboardFilePaths(id, paths)) {
-      if (handlePrimaryFileOffer(id, seqNum, paths)) {
-        return;
+    Clipboard probe;
+    if (m_primaryClient->getClipboard(id, &probe)) {
+      const std::string probeData = probe.marshall();
+      if (!clipboardMarshalledWithoutFiles(probeData)) {
+        std::vector<std::string> paths;
+        if (m_primaryClient->getClipboardFilePaths(id, paths)) {
+          if (handlePrimaryFileOffer(id, seqNum, paths)) {
+            return;
+          }
+        }
       }
     }
   }

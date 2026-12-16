@@ -50,6 +50,15 @@ if [ -n "$(git status --porcelain -- src)" ]; then
 fi
 log "branch=$CUR_BRANCH head=$HEAD_SHA"
 
+if ! lsof -nP -iTCP:24800 -sTCP:LISTEN >/dev/null 2>&1; then
+  log "Mac is not listening on 24800 — trying tools/ai/mac-start.sh"
+  if bash "$ROOT/tools/ai/mac-start.sh"; then
+    log "Mac server is up"
+  else
+    log "WARNING: Mac server still down; deploy may finish with NO_CONNECTION until you start Deskflow-TIS from Dock or re-run mac-start.sh"
+  fi
+fi
+
 log "pushing to $GIT_REMOTE/$BRANCH"
 git push "$GIT_REMOTE" "$BRANCH"
 
