@@ -20,6 +20,8 @@ public:
   explicit CoreIpcClient(QObject *parent = nullptr);
 
   void sendStop();
+  //! Asks the core to stop the file transfer that is currently running.
+  void sendCancelClipboardTransfer();
 
 Q_SIGNALS:
   void commandReceived(const QString &command, const QString &args);

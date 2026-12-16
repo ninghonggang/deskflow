@@ -11,6 +11,7 @@
 class QLabel;
 class QProgressBar;
 class QTimer;
+class QToolButton;
 class QWidget;
 
 //! One small notice in the corner that shows the file transfers of this computer.
@@ -39,9 +40,17 @@ public:
   void startTransfer(const QString &direction, qint64 total, const QString &peer);
   void updateTransfer(const QString &direction, qint64 sent, qint64 total, const QString &peer);
   void finishTransfer(const QString &direction, const QString &peer);
+  //! Shows a failure in red (title unchanged, row red + error icon) until closed.
+  void failTransfer(const QString &direction, const QString &peer, const QString &reason);
+  //! The transfer was cancelled (by the user): drops the row without the red state.
+  void cancelTransfer(const QString &direction);
 
   //! Brings the window back after the user hid it.
   void showAgain();
+
+Q_SIGNALS:
+  //! The user pressed Cancel while a transfer was running.
+  void cancelRequested();
 
 protected:
   void closeEvent(QCloseEvent *event) override;
@@ -51,12 +60,15 @@ private:
   struct Row
   {
     QWidget *box = nullptr;
+    QLabel *icon = nullptr;
+    QIcon baseIcon;
     QLabel *title = nullptr;
     QLabel *status = nullptr;
     QProgressBar *bar = nullptr;
     bool active = false;
     bool preparing = false;
     bool done = false;
+    bool failed = false;
     qint64 total = 0;
   };
 
@@ -65,6 +77,9 @@ private:
   bool isSending(const QString &direction) const;
   void resetRow(Row &row);
   void updateTitle(Row &row);
+  void updateCancelButton();
+  bool hasActiveRow() const;
+  static QString failureText(const QString &reason);
   void showWindow();
   void placeInCorner();
   void keepInCorner();
@@ -86,6 +101,7 @@ private:
   QString m_sendingPeer;
   QString m_receivingPeer;
   bool m_preparingPending = false;
+  QToolButton *m_cancelButton = nullptr;
   QTimer *m_prepareTimer = nullptr;
   QTimer *m_prepareTimeout = nullptr;
   QTimer *m_closeTimer = nullptr;

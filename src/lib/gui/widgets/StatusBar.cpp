@@ -249,6 +249,35 @@ void StatusBar::showClipboardOverLimit(qint64 bytes, qint64 limit)
   m_clipboardOverLimitTimer->start(kClipboardNoticeTimeoutMs);
 }
 
+void StatusBar::showClipboardFailed(const QString &peer, const QString &direction, const QString &reason)
+{
+  QString text;
+  if (reason == QStringLiteral("cancelled")) {
+    text = tr("File transfer cancelled");
+  } else if (reason == QStringLiteral("source_unavailable")) {
+    text = tr("File transfer failed: the source file is no longer available");
+  } else if (reason == QStringLiteral("verify_failed")) {
+    text = tr("File transfer failed: checksum mismatch");
+  } else if (reason == QStringLiteral("timeout")) {
+    text = tr("File transfer timed out");
+  } else if (reason == QStringLiteral("disconnected")) {
+    text = tr("File transfer failed: connection lost");
+  } else if (reason == QStringLiteral("superseded")) {
+    text = tr("File transfer cancelled: the clipboard changed");
+  } else {
+    text = tr("File transfer failed");
+  }
+  const QString name = clipboardPeerName(peer);
+  if (!name.isEmpty()) {
+    text = tr("%1 (%2)").arg(text, name);
+  }
+  const auto icon = QIcon::fromTheme(QIcon::ThemeIcon::DialogWarning);
+  m_lblClipboardOverLimit->setPixmap(icon.pixmap(QSize(32, 32)));
+  m_lblClipboardOverLimit->setToolTip(text);
+  m_lblClipboardOverLimit->setVisible(true);
+  m_clipboardOverLimitTimer->start(kClipboardNoticeTimeoutMs);
+}
+
 void StatusBar::showDiscoveryStatus(const QString &status)
 {
   // An empty status clears the indicator (e.g. once connected).

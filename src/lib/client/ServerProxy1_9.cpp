@@ -164,11 +164,18 @@ bool ServerProxy1_9::recvFileFetch()
     }
     ipcSendClipboardProgress(QStringLiteral("sending"), static_cast<qint64>(sent), static_cast<qint64>(total), QString());
   });
-  sender->setDone([this](bool ok) {
-    ipcSendToClient(QStringLiteral("clipboardSent"), QString());
-    if (!ok) {
-      LOG_WARN("file clipboard: sending files to the server failed");
+  sender->setDone([this](bool ok, deskflow::fileclip::CancelReason reason) {
+    if (ok) {
+      ipcSendToClient(QStringLiteral("clipboardSent"), QString());
+      return;
     }
+    LOG_WARN(
+        "file clipboard: sending files to the server failed (%s)", deskflow::fileclip::cancelReasonToken(reason)
+    );
+    ipcSendToClient(
+        QStringLiteral("clipboardFailed"),
+        QStringLiteral(",sending,%1").arg(QString::fromLatin1(deskflow::fileclip::cancelReasonToken(reason)))
+    );
   });
   m_sender = std::move(sender);
   m_senderId = id;
@@ -178,6 +185,7 @@ bool ServerProxy1_9::recvFileFetch()
     m_senderId = 0;
     m_senderSeq = 0;
     deskflow::fileclip::sendCancel(getStream(), id, seq, deskflow::fileclip::CancelReason::SourceFailed);
+    ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",sending,source_unavailable"));
   }
   return true;
 }
@@ -205,6 +213,7 @@ bool ServerProxy1_9::recvFileChunk()
   if (!m_receive.receiver->onChunk(entryIndex, offset, data)) {
     m_receive.failed = true;
     m_receive.receiver->abort();
+    ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,verify_failed"));
     return true;
   }
   ipcSendClipboardProgress(
@@ -233,6 +242,7 @@ bool ServerProxy1_9::recvFileFinish()
   if (!m_receive.receiver->onFinish(entryIndex, digest)) {
     m_receive.failed = true;
     m_receive.receiver->abort();
+    ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,verify_failed"));
     return true;
   }
   if (m_receive.receiver->done()) {
@@ -258,6 +268,9 @@ bool ServerProxy1_9::recvFileCancel()
   LOG_WARN(
       "file clipboard: cancelled by peer id=%d seq=%u reason=%u", static_cast<int>(id), seq, reason
   );
+  const auto cancelReason = static_cast<deskflow::fileclip::CancelReason>(reason);
+  const char *token = deskflow::fileclip::cancelReasonToken(cancelReason);
+  bool receiveFailed = false;
   {
     std::scoped_lock lock(m_receive.mutex);
     if (m_receive.started && m_receive.id == id && m_receive.seq == seq && !m_receive.done) {
@@ -265,7 +278,13 @@ bool ServerProxy1_9::recvFileCancel()
       if (m_receive.receiver) {
         m_receive.receiver->abort();
       }
+      receiveFailed = true;
     }
+  }
+  if (receiveFailed) {
+    ipcSendToClient(
+        QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,%1").arg(QString::fromLatin1(token))
+    );
   }
   if (m_sender && m_senderId == id && m_senderSeq == seq) {
     auto sender = std::move(m_sender);
@@ -274,6 +293,9 @@ bool ServerProxy1_9::recvFileCancel()
     m_senderId = 0;
     m_senderSeq = 0;
     m_senderAnnounced = false;
+    ipcSendToClient(
+        QStringLiteral("clipboardFailed"), QStringLiteral(",sending,%1").arg(QString::fromLatin1(token))
+    );
   }
   return true;
 }
@@ -326,6 +348,7 @@ std::vector<std::string> ServerProxy1_9::fetchFilePathsFor(ClipboardID id, uint3
     m_receive.started = true;
     m_receive.done = false;
     m_receive.failed = false;
+    m_receive.cancelSerial = deskflow::fileclip::transferCancelSerial();
     m_receive.staged.clear();
     const auto total = static_cast<qint64>(m_receive.receiver->total());
     ipcSendToClient(QStringLiteral("clipboardReceiving"), QString::number(total));
@@ -336,17 +359,18 @@ std::vector<std::string> ServerProxy1_9::fetchFilePathsFor(ClipboardID id, uint3
     deskflow::fileclip::sendFetch(getStream(), id, seq);
   }
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   for (;;) {
+    bool timedOut = false;
+    bool cancelled = false;
+    bool stale = false;
     {
       std::scoped_lock lock(m_receive.mutex);
       if (m_receive.id != id || m_receive.seq != seq) {
+        // The offer this paste belongs to was replaced (new copy or new offer).
+        stale = true;
+      } else if (m_receive.failed) {
         return {};
-      }
-      if (m_receive.failed) {
-        return {};
-      }
-      if (m_receive.done) {
+      } else if (m_receive.done) {
         if (itemIndex < 0) {
           return m_receive.staged;
         }
@@ -354,16 +378,35 @@ std::vector<std::string> ServerProxy1_9::fetchFilePathsFor(ClipboardID id, uint3
           return {m_receive.staged[static_cast<size_t>(itemIndex)]};
         }
         return {};
+      } else if (deskflow::fileclip::transferCancelSerial() != m_receive.cancelSerial) {
+        // The user pressed Cancel in the progress window.
+        m_receive.failed = true;
+        if (m_receive.receiver) {
+          m_receive.receiver->abort();
+        }
+        cancelled = true;
+      } else if (m_receive.receiver && m_receive.receiver->stalledFor(deskflow::fileclip::kInactivityTimeoutSeconds)) {
+        // No chunk for the whole timeout: give up on this transfer.
+        m_receive.failed = true;
+        m_receive.receiver->abort();
+        timedOut = true;
       }
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      LOG_WARN("file clipboard: timed out waiting for files id=%d seq=%u", static_cast<int>(id), seq);
-      std::scoped_lock lock(m_receive.mutex);
-      m_receive.failed = true;
-      if (m_receive.receiver) {
-        m_receive.receiver->abort();
-      }
+    if (cancelled) {
+      LOG_INFO("file clipboard: cancelled by user id=%d seq=%u", static_cast<int>(id), seq);
+      deskflow::fileclip::sendCancel(getStream(), id, seq, deskflow::fileclip::CancelReason::User);
+      ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,cancelled"));
+      return {};
+    }
+    if (timedOut) {
+      LOG_WARN("file clipboard: no progress for %d s, cancelling id=%d seq=%u", deskflow::fileclip::kInactivityTimeoutSeconds, static_cast<int>(id), seq);
       deskflow::fileclip::sendCancel(getStream(), id, seq, deskflow::fileclip::CancelReason::Timeout);
+      ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,timeout"));
+      return {};
+    }
+    if (stale) {
+      deskflow::fileclip::sendCancel(getStream(), id, seq, deskflow::fileclip::CancelReason::Superseded);
+      ipcSendToClient(QStringLiteral("clipboardFailed"), QStringLiteral(",receiving,superseded"));
       return {};
     }
 #ifdef _WIN32

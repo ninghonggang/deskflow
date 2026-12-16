@@ -49,6 +49,8 @@ public:
   void applyLogLevel();
   void clearSettings();
   void retryDaemon();
+  //! Tells the core to stop the running file transfer (Cancel button).
+  void cancelClipboardTransfer();
 
   // getters
   Settings::CoreMode mode() const
@@ -105,6 +107,9 @@ Q_SIGNALS:
   void clipboardReceiving(qint64 bytes, const QString &peer);
   void clipboardReceived(const QString &peer);
   void clipboardOverLimit(qint64 bytes, qint64 limit);
+  //! A file transfer failed; \p direction is "sending" or "receiving",
+  //! \p reason one of source_unavailable / verify_failed / timeout / disconnected / superseded / cancelled / failed.
+  void clipboardFailed(const QString &peer, const QString &direction, const QString &reason);
 
 private Q_SLOTS:
   void onProcessFinished(int exitCode, QProcess::ExitStatus);

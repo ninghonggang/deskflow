@@ -7,6 +7,7 @@
 #include "deskflow/FileClipboard.h"
 
 #include "base/Event.h"
+#include "base/EventTypes.h"
 #include "base/IEventQueue.h"
 #include "base/Log.h"
 #include "deskflow/ProtocolTypes.h"
@@ -21,6 +22,17 @@ namespace deskflow::fileclip {
 
 namespace {
 std::atomic<bool> s_lazyFileClipboard{false};
+std::atomic<uint64_t> s_cancelSerial{0};
+} // namespace
+
+void requestTransferCancel()
+{
+  s_cancelSerial.fetch_add(1);
+}
+
+uint64_t transferCancelSerial()
+{
+  return s_cancelSerial.load();
 }
 
 void setLazyFileClipboard(bool enabled)
@@ -31,6 +43,40 @@ void setLazyFileClipboard(bool enabled)
 bool lazyFileClipboard()
 {
   return s_lazyFileClipboard.load();
+}
+
+const char *cancelReasonToken(CancelReason reason)
+{
+  switch (reason) {
+  case CancelReason::User:
+    return "cancelled";
+  case CancelReason::Superseded:
+    return "superseded";
+  case CancelReason::SourceFailed:
+    return "source_unavailable";
+  case CancelReason::VerifyFailed:
+    return "verify_failed";
+  case CancelReason::Timeout:
+    return "timeout";
+  }
+  return "cancelled";
+}
+
+CancelReason cancelReasonFromToken(const std::string &token)
+{
+  if (token == "source_unavailable") {
+    return CancelReason::SourceFailed;
+  }
+  if (token == "verify_failed") {
+    return CancelReason::VerifyFailed;
+  }
+  if (token == "timeout") {
+    return CancelReason::Timeout;
+  }
+  if (token == "superseded") {
+    return CancelReason::Superseded;
+  }
+  return CancelReason::User;
 }
 
 std::string encodeDescriptor(const filedrag::Manifest &manifest)
@@ -288,7 +334,17 @@ bool Receiver::start(ClipboardID id, uint32_t seq, const filedrag::Manifest &man
       "file clipboard: receiving id=%d seq=%u files=%u bytes=%llu", static_cast<int>(id), seq, m_sink->fileCount(),
       static_cast<unsigned long long>(m_sink->expectedBytes())
   );
+  m_lastActivity = std::chrono::steady_clock::now();
   return true;
+}
+
+bool Receiver::stalledFor(int seconds) const
+{
+  if (!active()) {
+    return false;
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - m_lastActivity;
+  return elapsed >= std::chrono::seconds(seconds);
 }
 
 uint64_t Receiver::received() const
@@ -314,6 +370,7 @@ bool Receiver::onChunk(uint32_t entryIndex, uint64_t offset, const std::string &
     m_failed = true;
     return false;
   }
+  m_lastActivity = std::chrono::steady_clock::now();
   return true;
 }
 
@@ -327,6 +384,7 @@ bool Receiver::onFinish(uint32_t entryIndex, const std::string &digest)
     m_failed = true;
     return false;
   }
+  m_lastActivity = std::chrono::steady_clock::now();
   if (m_sink->complete()) {
     m_sink->keep();
     m_staged = m_sink->stagedItems();
@@ -380,10 +438,50 @@ Sender::Sender(
 
 Sender::~Sender()
 {
+  if (m_timeoutTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_timeoutTimer);
+    m_events->deleteTimer(m_timeoutTimer);
+    m_timeoutTimer = nullptr;
+  }
   if (m_handlersInstalled) {
     m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
     m_handlersInstalled = false;
   }
+}
+
+void Sender::armTimeout()
+{
+  disarmTimeout();
+  m_timeoutTimer = m_events->newOneShotTimer(static_cast<double>(kInactivityTimeoutSeconds), nullptr);
+  m_events->addHandler(EventTypes::Timer, m_timeoutTimer, [this](const Event &) { onTimeout(); });
+}
+
+void Sender::disarmTimeout()
+{
+  if (m_timeoutTimer == nullptr) {
+    return;
+  }
+  m_events->removeHandler(EventTypes::Timer, m_timeoutTimer);
+  m_events->deleteTimer(m_timeoutTimer);
+  m_timeoutTimer = nullptr;
+}
+
+void Sender::onTimeout()
+{
+  // The timer is one-shot: release its handle before failing the transfer.
+  if (m_timeoutTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_timeoutTimer);
+    m_events->deleteTimer(m_timeoutTimer);
+    m_timeoutTimer = nullptr;
+  }
+  if (!m_active) {
+    return;
+  }
+  LOG_WARN(
+      "file clipboard: no progress for %d s sending id=%d seq=%u, giving up", kInactivityTimeoutSeconds,
+      static_cast<int>(m_id), m_seq
+  );
+  finish(false, CancelReason::Timeout, true);
 }
 
 bool Sender::start()
@@ -404,10 +502,12 @@ bool Sender::start()
   m_events->addHandler(EventTypes::StreamOutputFlushed, m_streamTarget, [this](const auto &) { pump(); });
   m_handlersInstalled = true;
   m_active = true;
+  m_cancelSerial = transferCancelSerial();
   LOG_INFO(
       "file clipboard: sending id=%d seq=%u files=%zu bytes=%llu", static_cast<int>(m_id), m_seq,
       m_source->manifest().fileCount(), static_cast<unsigned long long>(m_total)
   );
+  armTimeout();
   pump();
   return true;
 }
@@ -417,10 +517,15 @@ void Sender::pump()
   if (!m_active) {
     return;
   }
+  if (transferCancelSerial() != m_cancelSerial) {
+    LOG_INFO("file clipboard: cancelled by user id=%d seq=%u", static_cast<int>(m_id), m_seq);
+    finish(false, CancelReason::User, true);
+    return;
+  }
   try {
     auto chunk = m_source->next();
     if (!chunk) {
-      finish(true, false);
+      finish(true, CancelReason::User, false);
       return;
     }
     sendChunk(m_stream, m_id, m_seq, chunk->entryIndex, chunk->offset, chunk->data);
@@ -431,32 +536,35 @@ void Sender::pump()
     if (m_progress) {
       m_progress(m_sent, m_total);
     }
+    // Any chunk counts as progress: restart the inactivity timer.
+    armTimeout();
   } catch (const std::exception &e) {
     LOG_WARN("file clipboard: source failed for id=%d: %s", static_cast<int>(m_id), e.what());
-    finish(false, true);
+    finish(false, CancelReason::SourceFailed, true);
   }
 }
 
 void Sender::stop()
 {
   if (m_active) {
-    finish(false, true);
+    finish(false, CancelReason::User, true);
   }
 }
 
-void Sender::finish(bool ok, bool cancel)
+void Sender::finish(bool ok, CancelReason reason, bool cancel)
 {
-  if (!m_active && m_handlersInstalled == false) {
+  if (!m_active) {
     return;
   }
   m_active = false;
+  disarmTimeout();
   if (m_handlersInstalled) {
     m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
     m_handlersInstalled = false;
   }
   if (cancel) {
     try {
-      sendCancel(m_stream, m_id, m_seq, CancelReason::User);
+      sendCancel(m_stream, m_id, m_seq, reason);
     } catch (...) {
       LOG_DEBUG("file clipboard: could not send cancel (stream closed)");
     }
@@ -465,7 +573,7 @@ void Sender::finish(bool ok, bool cancel)
   auto done = std::move(m_done);
   m_done = nullptr;
   if (done) {
-    done(ok);
+    done(ok, reason);
   }
 }
 

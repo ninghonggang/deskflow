@@ -24,6 +24,9 @@ QString formatBytes(qint64 bytes)
   return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / 1024.0 / 1024.0, 0, 'f', 1);
 }
 
+constexpr auto kFailedStyle = "color: #d9534f;";
+constexpr auto kFailedBarStyle = "QProgressBar::chunk { background-color: #d9534f; }";
+
 } // namespace
 
 ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
@@ -64,6 +67,20 @@ ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
   hideButton->setToolTip(tr("Hide"));
   connect(hideButton, &QToolButton::clicked, this, &QDialog::hide);
   header->addWidget(hideButton);
+
+  m_cancelButton = new QToolButton(this);
+  m_cancelButton->setAutoRaise(true);
+  m_cancelButton->setFocusPolicy(Qt::NoFocus);
+  m_cancelButton->setCursor(Qt::PointingHandCursor);
+  m_cancelButton->setText(tr("Cancel"));
+  m_cancelButton->setToolTip(tr("Stop the running file transfer"));
+  m_cancelButton->hide();
+  connect(m_cancelButton, &QToolButton::clicked, this, [this] {
+    if (hasActiveRow()) {
+      Q_EMIT cancelRequested();
+    }
+  });
+  header->addWidget(m_cancelButton);
   layout->addLayout(header);
 
   layout->addWidget(createRow(m_sending, QIcon::fromTheme(QStringLiteral("cloud-upload"))));
@@ -95,9 +112,22 @@ ClipboardProgressDialog::ClipboardProgressDialog(QWidget *parent)
 
   m_closeTimer->setSingleShot(true);
   connect(m_closeTimer, &QTimer::timeout, this, [this] {
+    if (m_sending.failed || m_receiving.failed) {
+      // A failed row stays red until the user closes the window; only the
+      // completed row beside it is dropped.
+      if (m_sending.done) {
+        resetRow(m_sending);
+      }
+      if (m_receiving.done) {
+        resetRow(m_receiving);
+      }
+      updateCancelButton();
+      return;
+    }
     hide();
     resetRow(m_sending);
     resetRow(m_receiving);
+    updateCancelButton();
   });
 }
 
@@ -110,6 +140,8 @@ QWidget *ClipboardProgressDialog::createRow(Row &row, const QIcon &icon)
   auto *iconLabel = new QLabel(box);
   iconLabel->setPixmap(icon.pixmap(QSize(28, 28)));
   layout->addWidget(iconLabel, 0, Qt::AlignTop);
+  row.icon = iconLabel;
+  row.baseIcon = icon;
 
   auto *right = new QVBoxLayout;
   right->setSpacing(2);
@@ -144,12 +176,55 @@ void ClipboardProgressDialog::resetRow(Row &row)
   row.active = false;
   row.preparing = false;
   row.done = false;
+  row.failed = false;
   row.total = 0;
   row.box->hide();
+  row.bar->setStyleSheet(QString());
   row.bar->setRange(0, 100);
   row.bar->setValue(0);
+  row.title->setStyleSheet(QString());
+  row.status->setStyleSheet(QString());
   row.title->clear();
   row.status->clear();
+  if (row.icon != nullptr) {
+    row.icon->setPixmap(row.baseIcon.pixmap(QSize(28, 28)));
+  }
+}
+
+bool ClipboardProgressDialog::hasActiveRow() const
+{
+  return m_sending.active || m_receiving.active || m_sending.preparing || m_receiving.preparing;
+}
+
+void ClipboardProgressDialog::updateCancelButton()
+{
+  if (m_cancelButton == nullptr) {
+    return;
+  }
+  m_cancelButton->setVisible(hasActiveRow());
+}
+
+QString ClipboardProgressDialog::failureText(const QString &reason)
+{
+  if (reason == QStringLiteral("source_unavailable")) {
+    return tr("Failed: the source file is no longer available");
+  }
+  if (reason == QStringLiteral("verify_failed")) {
+    return tr("Failed: checksum mismatch");
+  }
+  if (reason == QStringLiteral("timeout")) {
+    return tr("Failed: the transfer timed out");
+  }
+  if (reason == QStringLiteral("disconnected")) {
+    return tr("Failed: the connection was lost");
+  }
+  if (reason == QStringLiteral("superseded")) {
+    return tr("Cancelled: the clipboard changed");
+  }
+  if (reason == QStringLiteral("cancelled")) {
+    return tr("Cancelled");
+  }
+  return tr("Failed");
 }
 
 void ClipboardProgressDialog::updateTitle(Row &row)
@@ -218,12 +293,14 @@ void ClipboardProgressDialog::cancelPreparing()
   m_prepareTimer->stop();
   m_prepareTimeout->stop();
   if (!m_sending.preparing) {
+    updateCancelButton();
     return;
   }
   resetRow(m_sending);
   if (!m_sending.active && !m_receiving.active) {
     hide();
   }
+  updateCancelButton();
 }
 
 void ClipboardProgressDialog::startTransfer(const QString &direction, qint64 total, const QString &peer)
@@ -236,6 +313,7 @@ void ClipboardProgressDialog::startTransfer(const QString &direction, qint64 tot
       if (!m_sending.active && !m_receiving.active) {
         hide();
       }
+      updateCancelButton();
     }
     return;
   }
@@ -258,6 +336,7 @@ void ClipboardProgressDialog::startTransfer(const QString &direction, qint64 tot
   row.bar->setValue(0);
   row.status->setText(tr("%1 / %2 (0%)").arg(formatBytes(0), formatBytes(total)));
   showWindow();
+  updateCancelButton();
 }
 
 void ClipboardProgressDialog::updateTransfer(
@@ -313,6 +392,7 @@ void ClipboardProgressDialog::finishTransfer(const QString &direction, const QSt
     if (!m_sending.active && !m_receiving.active) {
       hide();
     }
+    updateCancelButton();
     return;
   }
   if (!row.active) {
@@ -324,6 +404,55 @@ void ClipboardProgressDialog::finishTransfer(const QString &direction, const QSt
   // the transfer was running, then close after a moment.
   showWindow();
   scheduleClose();
+  updateCancelButton();
+}
+
+void ClipboardProgressDialog::failTransfer(const QString &direction, const QString &peer, const QString &reason)
+{
+  m_preparingPending = false;
+  m_prepareTimer->stop();
+  m_prepareTimeout->stop();
+  m_closeTimer->stop();
+
+  Row &row = rowFor(direction);
+  if (isSending(direction)) {
+    m_sendingPeer = peer;
+  } else {
+    m_receivingPeer = peer;
+  }
+  row.active = false;
+  row.preparing = false;
+  row.done = false;
+  row.failed = true;
+  row.box->show();
+  updateTitle(row);
+  row.bar->setRange(0, 100);
+  row.bar->setValue(100);
+  row.bar->setStyleSheet(QString::fromLatin1(kFailedBarStyle));
+  row.status->setText(failureText(reason));
+  row.status->setStyleSheet(QString::fromLatin1(kFailedStyle));
+  row.title->setStyleSheet(QString::fromLatin1(kFailedStyle));
+  if (row.icon != nullptr) {
+    const auto errorIcon = QIcon::fromTheme(QStringLiteral("dialog-error"), row.baseIcon);
+    row.icon->setPixmap(errorIcon.pixmap(QSize(28, 28)));
+  }
+  // Failures stay visible until the user closes the window.
+  showWindow();
+  updateCancelButton();
+}
+
+void ClipboardProgressDialog::cancelTransfer(const QString &direction)
+{
+  Row &row = rowFor(direction);
+  if (!row.active && !row.preparing && !row.failed) {
+    updateCancelButton();
+    return;
+  }
+  resetRow(row);
+  if (!m_sending.active && !m_receiving.active && !m_sending.done && !m_receiving.done && !m_receiving.failed) {
+    hide();
+  }
+  updateCancelButton();
 }
 
 void ClipboardProgressDialog::scheduleClose()

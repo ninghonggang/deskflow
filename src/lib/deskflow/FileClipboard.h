@@ -11,6 +11,7 @@
 
 #include <QCryptographicHash>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -20,6 +21,7 @@
 #include <vector>
 
 struct IEventQueue;
+class EventQueueTimer;
 
 namespace deskflow {
 class IStream;
@@ -46,6 +48,14 @@ enum class CancelReason : uint8_t
   Timeout = 4,    ///< No progress within the transfer timeout
 };
 
+//! Seconds without a chunk of progress after which a transfer is failed.
+inline constexpr int kInactivityTimeoutSeconds = 30;
+
+//! Stable short token of a cancel reason, used for logs and the clipboardFailed IPC.
+const char *cancelReasonToken(CancelReason reason);
+//! Parses a token produced by cancelReasonToken(); unknown values map to User.
+CancelReason cancelReasonFromToken(const std::string &token);
+
 //! File manifest carried by an offer (no file contents).
 struct Offer
 {
@@ -59,6 +69,13 @@ struct Offer
 //! the 1.9 lazy file clipboard, where a paste fetches the files instead.
 void setLazyFileClipboard(bool enabled);
 bool lazyFileClipboard();
+
+//! Asks any running file transfer on this computer to stop (the GUI's Cancel).
+//! Thread-safe: the cancel arrives on the GUI's IPC thread.
+void requestTransferCancel();
+//! Monotonic counter bumped by requestTransferCancel(); transfers remember the
+//! value they started with and stop when it changes.
+uint64_t transferCancelSerial();
 
 //! Encode/decode the manifest descriptor carried by kMsgCOffer.
 std::string encodeDescriptor(const filedrag::Manifest &manifest);
@@ -213,6 +230,8 @@ public:
   }
   uint64_t received() const;
   uint64_t total() const;
+  //! True when no chunk arrived for \p seconds (after start or the last chunk).
+  bool stalledFor(int seconds) const;
   //! Top-level staged paths once done() is true.
   const std::vector<std::string> &stagedPaths() const
   {
@@ -234,6 +253,7 @@ private:
   bool m_done = false;
   bool m_failed = false;
   std::vector<std::string> m_staged;
+  std::chrono::steady_clock::time_point m_lastActivity{};
 };
 
 //! Streams the files of a manifest over an existing stream, one chunk per flush.
@@ -241,7 +261,8 @@ class Sender
 {
 public:
   using ProgressFn = std::function<void(uint64_t sent, uint64_t total)>;
-  using DoneFn = std::function<void(bool ok)>;
+  //! Called once when streaming ends; \p reason tells why it failed when ok is false.
+  using DoneFn = std::function<void(bool ok, CancelReason reason)>;
 
   Sender(
       IEventQueue *events, deskflow::IStream *stream, ClipboardID id, uint32_t seq, std::vector<std::string> paths
@@ -277,17 +298,22 @@ public:
 
 private:
   void pump();
-  void finish(bool ok, bool cancel);
+  void finish(bool ok, CancelReason reason, bool cancel);
+  void armTimeout();
+  void disarmTimeout();
+  void onTimeout();
 
   IEventQueue *m_events = nullptr;
   deskflow::IStream *m_stream = nullptr;
   void *m_streamTarget = nullptr;
+  EventQueueTimer *m_timeoutTimer = nullptr;
   ClipboardID m_id = 0;
   uint32_t m_seq = 0;
   std::vector<std::string> m_paths;
   std::unique_ptr<Source> m_source;
   uint64_t m_sent = 0;
   uint64_t m_total = 0;
+  uint64_t m_cancelSerial = 0;
   bool m_active = false;
   bool m_handlersInstalled = false;
   ProgressFn m_progress;

@@ -38,6 +38,8 @@ public:
   void showClipboardReceiving(qint64 bytes, const QString &peer);
   void showClipboardReceived(const QString &peer);
   void showClipboardOverLimit(qint64 bytes, qint64 limit);
+  //! Shows why a file transfer failed (or was cancelled) with the peer name and direction.
+  void showClipboardFailed(const QString &peer, const QString &direction, const QString &reason);
   void showDiscoveryStatus(const QString &status);
 
 Q_SIGNALS:

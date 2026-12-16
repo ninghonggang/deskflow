@@ -8,6 +8,7 @@
 
 #include "base/Log.h"
 #include "common/Constants.h"
+#include "deskflow/FileClipboard.h"
 
 #include <QLocalSocket>
 
@@ -35,6 +36,12 @@ void CoreIpcServer::processCommand(QLocalSocket *clientSocket, const QString &co
     writeToClientSocket(clientSocket, QStringLiteral("ok"));
     broadcastCommand(QStringLiteral("bye"));
     Q_EMIT stopProcessRequested();
+    return;
+  }
+  if (command == QStringLiteral("clipboardCancel")) {
+    LOG_DEBUG("core ipc server got clipboard cancel request");
+    writeToClientSocket(clientSocket, QStringLiteral("ok"));
+    deskflow::fileclip::requestTransferCancel();
     return;
   }
   LOG_WARN("core ipc server got unknown command: %s", command.toUtf8().constData());

@@ -54,6 +54,8 @@ private:
     bool started = false;
     bool done = false;
     bool failed = false;
+    //! fileclip cancel counter when this receive started (GUI Cancel bumps it).
+    uint64_t cancelSerial = 0;
     std::vector<std::string> staged;
   };
   ReceiveState m_receive;

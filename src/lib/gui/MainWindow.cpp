@@ -293,6 +293,18 @@ void MainWindow::connectSlots()
   connect(&m_coreProcess, &CoreProcess::clipboardSent, m_statusBar, &StatusBar::showClipboardSent);
   connect(&m_coreProcess, &CoreProcess::clipboardReceived, m_statusBar, &StatusBar::showClipboardReceived);
   connect(&m_coreProcess, &CoreProcess::clipboardOverLimit, m_statusBar, &StatusBar::showClipboardOverLimit);
+  connect(
+      &m_coreProcess, &CoreProcess::clipboardFailed, this,
+      [this](const QString &peer, const QString &direction, const QString &reason) {
+        if (reason == QStringLiteral("cancelled")) {
+          m_clipboardProgress->cancelTransfer(direction);
+        } else {
+          m_clipboardProgress->failTransfer(direction, peer, reason);
+        }
+      }
+  );
+  connect(&m_coreProcess, &CoreProcess::clipboardFailed, m_statusBar, &StatusBar::showClipboardFailed);
+  connect(m_clipboardProgress, &ClipboardProgressDialog::cancelRequested, &m_coreProcess, &CoreProcess::cancelClipboardTransfer);
 
   connect(m_actionAbout, &QAction::triggered, this, &MainWindow::openAboutDialog);
   connect(m_actionMinimize, &QAction::triggered, this, &MainWindow::hide);

@@ -18,6 +18,7 @@
 #include "deskflow/MouseTypes.h"
 #include "server/Config.h"
 
+#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <map>
@@ -356,9 +357,13 @@ private:
   void installPrimaryFilePromise(ClipboardID id);
   void handleFileFetchRequest(const Event &event);
   void failPrimaryReceive();
+  void checkPrimaryReceiveTimeout();
+  void startPrimaryReceiveWatchdog();
+  void stopPrimaryReceiveWatchdog();
   void resetFileOffer(ClipboardID id);
-  void stopFileSender(BaseClientProxy *client);
-  void stopAllFileSenders();
+  //! Stops streaming to \p client; a non-null token also reports a sending failure.
+  void stopFileSender(BaseClientProxy *client, const char *failToken = nullptr);
+  void stopAllFileSenders(const char *failToken = nullptr);
   void cleanupFileClipboardForClient(BaseClientProxy *client);
   void updateLazyFileClipboard();
   void syncClipboardsWhenMouseIdle();
@@ -438,6 +443,8 @@ private:
     bool finished = false;
     bool ok = false;
     std::vector<std::string> paths;
+    //! Time of the last chunk, so waiting for a large transfer does not time out.
+    std::chrono::steady_clock::time_point lastActivity{std::chrono::steady_clock::now()};
   };
 
   struct FileFetchRequest
@@ -505,6 +512,10 @@ private:
   ClipboardID m_primaryPromiseId = 0;
   uint32_t m_primaryPromiseSeq = 0;
   std::map<BaseClientProxy *, std::unique_ptr<deskflow::fileclip::Sender>> m_fileSenders;
+  //! Periodic check for a stalled incoming transfer on the primary.
+  EventQueueTimer *m_receiveWatchdogTimer = nullptr;
+  //! Cancel requests seen so far (the GUI's Cancel bumps it in fileclip).
+  uint64_t m_lastTransferCancelSerial = 0;
 
   // used in hello message sent to the client
   NetworkProtocol m_protocol = NetworkProtocol::Barrier;

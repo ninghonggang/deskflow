@@ -735,6 +735,22 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
     } else {
       qWarning("core ipc got invalid clipboard over limit args: %s", args.toUtf8().constData());
     }
+  } else if (command == "clipboardFailed") {
+    const auto peer = args.section(',', 0, 0);
+    const auto direction = args.section(',', 1, 1);
+    const auto reason = args.section(',', 2, 2);
+    if (!direction.isEmpty() && !reason.isEmpty()) {
+      Q_EMIT clipboardFailed(peer, direction, reason);
+    } else {
+      qWarning("core ipc got invalid clipboard failed args: %s", args.toUtf8().constData());
+    }
+  }
+}
+
+void CoreProcess::cancelClipboardTransfer()
+{
+  if (m_coreIpcClient && m_coreIpcClient->isConnected()) {
+    m_coreIpcClient->sendCancelClipboardTransfer();
   }
 }
 
