@@ -22,7 +22,9 @@
 脚本前置条件（当前这台 Mac 上已满足）：
 
 - 在项目根目录执行；`gh auth status` 正常（账户 `ninghonggang`）；`jq`、`python3`、`sshpass`（`/usr/local/bin/sshpass`）、`ssh`/`scp`、`unzip`、`curl` 已安装。
-- 与 Windows `192.168.0.51` 在同一局域网（能 ssh 通，用户 `nhg`；密码默认内置在脚本里，可用 `DESKFLOW_WIN_PASS=...` 覆盖）。
+- 与 Windows 客户端在同一局域网（能 ssh 通，用户 `nhg`；密码默认内置在脚本里，可用 `DESKFLOW_WIN_PASS=...` 覆盖）。
+- **Windows IP（DHCP）**：`win-deploy.sh` / `logs.sh` 在未设置 `DESKFLOW_WIN_HOST` 时用 `tools/ai/resolve-win-host.sh`（优先 `deskflow-core server` 的 ESTABLISHED `lsof`）；无连接时回退 `CLIENTS.md` 当前 IP。台账：`../001-Deskflow/CLIENTS.md`。日志 `accepted client connection` **不含 IP**。
+- **与 Deskflow-Pro 分离**：实验架构在 sibling 仓库 `Deskflow-Pro`（另开会话 / 另开工作区）；本仓库默认 **Mac = Deskflow-TIS**，CI = `ninghonggang/deskflow` `feature/clipboard-images`。
 - Windows 上存在计划任务 `deskflowcore` / `deskflowgui`，且 `C:\Program Files\Deskflow\` 可写（脚本用它们重启两端进程）。
 - 已 push 到 `ninghonggang/feature/clipboard-images`；CI 只构建**已推送的 commit**，所以工作区 `src/` 的改动必须先 commit。`tools/ai/win-deploy.sh` 会在检测到 `src/` 有未提交改动时直接报错退出。
 - 命令行运行需要终端网络/文件权限（Cursor 若弹出命令审批，选择允许/always allow；沙箱模式可能拦 ssh，需切到普通终端模式）。
@@ -58,11 +60,11 @@ bash tools/ai/logs.sh --grep 'WM_RENDERFORMAT|file promise|file clip'
 |---|---|
 | 仓库（本机开发目录） | `/Volumes/NhgWork/01-work/99-我的资料/MyProgram/001-Deskflow/deskflow-src` |
 | 远端 / 分支 | `ninghonggang/deskflow` → `feature/clipboard-images`（已 push） |
-| 当前 HEAD | 见 `git log -1`（写作时 `06bcbfa76` 及其后脚本提交）；功能代码最新 `71a540d51` |
+| 当前 HEAD | 见 `git log -1`（例：`3592efc6c` Mac lazy phase 修复）；以 `git log` 为准 |
 | 构建目录（Mac） | 同上仓库下 `build-clipboard/`（CMake + Ninja） |
 | Mac 运行程序 | `/Applications/Deskflow-TIS.app`（由 `build-clipboard/bin/Deskflow.app` 覆盖而来） |
 | Windows 运行程序 | `C:\Program Files\Deskflow\deskflow-core.exe` / `deskflow.exe`（CI 产物解压替换） |
-| 设备 | Mac（server）`192.168.0.53`：24800 端口，screen 名 `NhgMacBook`；Windows（client）`192.168.0.51`：screen 名 `DESKTOP-0J9OKKC` |
+| 设备 | Mac（server）`192.168.0.53`：24800，screen `NhgMacBook`；Windows（client）screen `DESKTOP-0J9OKKC`，**IP 见 `resolve-win-host.sh` / `CLIENTS.md`** |
 | Mac 配置 | `~/Library/Deskflow/Deskflow.conf`、`~/Library/Deskflow/deskflow-server.conf` |
 | 设计文档 | `docs/dev/clipboard_lazy_transfer.md`（§3.3 触发时机、§10 M4/门控、§13 协议顺序与回归、§11 风险、§12 M0 实测） |
 | 协议参考 | `docs/dev/protocol_reference.md`（新增 1.9 消息） |

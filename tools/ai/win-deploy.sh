@@ -14,11 +14,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+eval "$(bash "$ROOT/tools/ai/resolve-win-host.sh")"
 REPO="${DESKFLOW_GH_REPO:-ninghonggang/deskflow}"
 BRANCH="${DESKFLOW_BRANCH:-feature/clipboard-images}"
 WORKFLOW="${DESKFLOW_WORKFLOW:-Build Windows (clipboard images)}"
 GIT_REMOTE="${DESKFLOW_GIT_REMOTE:-ninghonggang}"
-WIN_HOST="${DESKFLOW_WIN_HOST:-192.168.0.51}"
+WIN_HOST="${DESKFLOW_WIN_HOST}"
 WIN_USER="${DESKFLOW_WIN_USER:-nhg}"
 WIN_PASS="${DESKFLOW_WIN_PASS:-nhg211981}"
 
@@ -41,6 +42,7 @@ gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
 [ -x /usr/local/bin/sshpass ] || [ -x "$(command -v sshpass)" ] || die "sshpass missing"
 
 cd "$ROOT"
+log "Windows deploy target: $WIN_USER@$WIN_HOST (override: DESKFLOW_WIN_HOST)"
 
 HEAD_SHA="$(git rev-parse HEAD)"
 CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD)"

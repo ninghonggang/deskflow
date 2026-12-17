@@ -12,7 +12,9 @@
 #                MAC_CORE_LOG (/tmp/core-m4.log), MAC_GUI_LOG (/tmp/gui-m4.log)
 set -euo pipefail
 
-WIN_HOST="${DESKFLOW_WIN_HOST:-192.168.0.51}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+eval "$(bash "$ROOT/tools/ai/resolve-win-host.sh")"
+WIN_HOST="${DESKFLOW_WIN_HOST}"
 WIN_USER="${DESKFLOW_WIN_USER:-nhg}"
 WIN_PASS="${DESKFLOW_WIN_PASS:-nhg211981}"
 MAC_CORE_LOG="${MAC_CORE_LOG:-/tmp/core-m4.log}"

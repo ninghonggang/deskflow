@@ -28,6 +28,8 @@ WorkBuddy 等价物是 BashTool **后台任务** `exec`（见 `~/.workbuddy/skil
 
 ## Windows 部署与日志
 
+Windows IP 随 DHCP 变化：`bash tools/ai/resolve-win-host.sh --print`（或设 `DESKFLOW_WIN_HOST`）。台账 `001-Deskflow/CLIENTS.md`。
+
 ```bash
 bash tools/ai/win-deploy.sh          # push + CI + 部署（src 须已 commit）
 bash tools/ai/logs.sh --errors
